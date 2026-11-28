@@ -1741,6 +1741,8 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         # - with it (the loop's rule): a step that fails only without the floor
         #   is floor-limited; the others are refinable, at the split cap or
         #   too narrow to halve, as the warning tells.
+        # The call is also not converged when the requested tolerance is below
+        # the resolution of the integral itself (_below_resolution).
         # A step can fail although it passed when accepted, because it was
         # judged against the running integral and, without
         # enforce_convergence, nothing re-checked it. A step accepted at
@@ -1762,16 +1764,18 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         record.pop("reduced_errors", None)
         final_fails = fails_requested | nonfinite
         floor_limited = fails_requested & ~fails_floor & ~nonfinite
-        # The split statistics and the check in one read of the device.
-        n_unsplit, max_split_depth, failed = torch.stack(
+        below_resolution = self._below_resolution(integral_f)
+        # The split statistics and the checks in one read of the device.
+        n_unsplit, max_split_depth, failed, unresolvable = torch.stack(
             [
                 (step_split_counts == 0).sum(),
                 step_split_counts.max(),
                 final_fails.any(),  # int64, by stack's type promotion
+                below_resolution,
             ]
         ).tolist()
         n_start_steps_split = n_start_steps - n_unsplit
-        converged = not failed
+        converged = not (failed or unresolvable)
         if not converged:
             self._warn_not_converged(
                 record,
@@ -1779,6 +1783,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                 final_fails,
                 nonfinite,
                 floor_limited,
+                bool(unresolvable),
                 mesh,
                 split_counts,
                 max_adaptive_splits,
@@ -2017,6 +2022,53 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         )
         return rec_positions[splittable], ~splittable, rec_remove
 
+    def _below_resolution(self, integral: torch.Tensor) -> torch.Tensor:
+        """
+        Tell whether the requested tolerance is below the integral's resolution.
+
+        No result in the solver's dtype can be closer to the exact integral I
+        than its rounding, up to ``u |I|`` with ``u = eps / 2`` the unit
+        roundoff (half the spacing of the numbers near I, relative to I). A
+        tolerance below that cannot be promised, however well every
+        subinterval meets it, so ``integrate`` reports such a call as not
+        converged. It is judged on the integral of f, without ``y0``, as the
+        tolerances are:
+
+        - norm family: ``max(atol, rtol * R(|I|)) < R(u * |I|)``, with R the
+          configured norm (``_reduce_norm``);
+        - ``"failure_fraction"``: component d is below resolution when
+          ``atol + rtol * |I[d]| < u * |I[d]|``, and the call when the
+          fraction of such components exceeds ``mesh_failure_tolerance`` (with
+          the accept rule's ``8 * eps`` allowance).
+
+        A NaN or Inf integral is never below resolution here (its comparisons
+        are False); the non-finite check reports it. For an integrand whose
+        positive and negative parts cancel, the rounding of the sum is about
+        ``eps`` times the sum of ``|contribution|``, more than ``u |I|``, so
+        this check can miss it; the rounding floor of those subintervals
+        usually catches it.
+
+        Parameters
+        ----------
+        integral : torch.Tensor
+            The integral of f, without ``y0``. Shape: [D].
+
+        Returns
+        -------
+        torch.Tensor
+            A 0-d bool tensor on the integral's device.
+        """
+        eps = torch.finfo(self.dtype).eps
+        abs_integral = torch.abs(integral)
+        resolution = 0.5 * eps * abs_integral
+        if self._is_failure_fraction:
+            below = self.atol + self.rtol * abs_integral < resolution
+            return below.to(self.dtype).mean() > self.mesh_failure_tolerance + 8 * eps
+        tolerance = torch.clamp(
+            self.rtol * self._reduce_norm(abs_integral), min=self.atol
+        )
+        return tolerance < self._reduce_norm(resolution)
+
     def _warn_not_converged(
         self,
         record: dict[str, torch.Tensor],
@@ -2024,6 +2076,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         final_fails: torch.Tensor,
         nonfinite: torch.Tensor,
         floor_limited: torch.Tensor,
+        below_resolution: bool,
         mesh: torch.Tensor,
         split_counts: torch.Tensor,
         max_adaptive_splits: int | None,
@@ -2071,6 +2124,10 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             Finite failing subintervals that the loop accepted through the
             rounding floor [N]: they fail the requested tolerance but pass the
             loop's rule.
+        below_resolution : bool
+            Whether the requested tolerance is below the resolution of the
+            integral (``_below_resolution``). The message then starts with
+            it, and is only that when no subinterval fails.
         mesh : torch.Tensor
             The final mesh [N + 1, T]; the record's row i is its subinterval i.
         split_counts : torch.Tensor
@@ -2191,8 +2248,37 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                 "(runtime_checks=True raises at the first such value); "
                 "refining cannot remove it"
             )
+        prefix = "The integral did not converge: "
+        if below_resolution:
+            # The numbers of the norm, or of the largest component for
+            # failure_fraction (whose tolerance is per component).
+            dtype_name = str(self.dtype).removeprefix("torch.")
+            unit_roundoff = 0.5 * torch.finfo(self.dtype).eps
+            size = float(
+                abs_integral.max()
+                if self._is_failure_fraction
+                else self._reduce_norm(abs_integral)
+            )
+            resolution = float(
+                (unit_roundoff * abs_integral).max()
+                if self._is_failure_fraction
+                else self._reduce_norm(unit_roundoff * abs_integral)
+            )
+            prefix += (
+                f"the requested tolerance (atol={float(self.atol):.3g}, "
+                f"rtol={float(self.rtol):.3g}) is below the resolution of "
+                f"{dtype_name} for |integral| = {size:.6g} (unit roundoff times "
+                f"|integral| = {resolution:.3g}): no {dtype_name} result can be "
+                "closer to the integral than its rounding. Loosen atol to at "
+                f"least {resolution:.3g} or rtol to at least {unit_roundoff:.3g}"
+                + (", or integrate in float64" if self.dtype == torch.float32 else "")
+                + ". "
+            )
+            if not bool(final_fails.any()):
+                logger.warning(prefix.rstrip())
+                return
         logger.warning(
-            "The integral did not converge: %d of %d accepted steps (%.1f%%) do "
+            prefix + "%d of %d accepted steps (%.1f%%) do "
             "not meet the tolerance (atol=%.3g, rtol=%.3g) judged against %s. "
             "Failing steps with a non-finite error ratio (a NaN/Inf error "
             "estimate or tolerance): %d. Largest error ratio among the finite "

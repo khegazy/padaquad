@@ -1177,3 +1177,66 @@ def test_corner_float32_floor_limited_seeds():
             limited.append(out.converged)
     assert limited
     assert not any(limited)
+
+
+# ---------------------------------------------------------------------------
+# converged requires a tolerance the integral's dtype can resolve
+# ---------------------------------------------------------------------------
+
+
+def test_tolerance_below_resolution_is_not_converged(caplog):
+    """|100 pi cos(pi t + 0.7)| integrates to about 200, whose unit roundoff in
+    float32 is about 1.2e-5: atol = 1e-6 cannot be met by any float32 result,
+    though every subinterval meets it. The warning names the resolution and
+    reports no failing subinterval."""
+    solver = adaptive_quadrature(
+        "uniform", "gk21", atol=1e-6, rtol=0.0, device="cpu", dtype=torch.float32
+    )
+    with caplog.at_level(logging.WARNING, logger="padaquad.quadrature.base"):
+        out, _ = solver.integrate(
+            lambda t: torch.abs(100 * math.pi * torch.cos(math.pi * t + 0.7)),
+            mesh=_MESH4.float(),
+        )
+    assert not bool(_floor_limited(out, 1e-6, torch.float32).any())  # precondition
+    assert out.converged is False
+    (message,) = _warning_messages(caplog)
+    assert "resolution" in message
+    assert "atol to at least" in message
+    assert "nan" not in message
+    assert "0 of" not in message
+
+
+@pytest.mark.parametrize(("rtol", "converged"), [(1e-7, True), (5e-8, False)])
+def test_float32_rtol_against_unit_roundoff(rtol, converged):
+    """float32 exp on 4 subintervals: rtol = 1e-7 is above the unit roundoff
+    u = 6.0e-8 and is met (the error is 4.8e-8 relative); rtol = 5e-8 is
+    below it."""
+    out, _ = integrate(
+        torch.exp, "gk21", atol=0.0, rtol=rtol, device="cpu", mesh=_MESH4.float()
+    )
+    assert out.converged is converged
+
+
+@pytest.mark.parametrize(("tolerated", "converged"), [(0.5, True), (0.0, False)])
+def test_failure_fraction_resolution_respects_mesh_failure_tolerance(
+    tolerated, converged
+):
+    """failure_fraction, float32, atol = 1e-5: component 0 (constant 1000) is
+    below its resolution (u * 1000 = 6e-5), component 1 (exp) is not. Half the
+    components are below resolution, which mesh_failure_tolerance = 0.5
+    allows and 0 does not."""
+    solver = adaptive_quadrature(
+        "uniform",
+        "gk21",
+        atol=1e-5,
+        rtol=0.0,
+        device="cpu",
+        dtype=torch.float32,
+        error_norm="failure_fraction",
+        mesh_failure_tolerance=tolerated,
+    )
+    out, _ = solver.integrate(
+        lambda t: torch.cat([1e3 + 0.0 * t, torch.exp(t)], dim=-1),
+        mesh=_MESH4.float(),
+    )
+    assert out.converged is converged

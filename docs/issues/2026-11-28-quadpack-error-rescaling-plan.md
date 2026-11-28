@@ -17,9 +17,10 @@ too small at corners, jumps and other features the rule does not resolve.
 - The merge prediction of the optimal mesh applies the same estimator to the
   interpolated values, so a merge is predicted by the rule that will judge the
   merged subinterval.
-- The two rules that assume the estimate shrinks as $h^k$ (the `power_law`
-  merge cutoff and the four-piece split) use the exponent of the rescaled
-  estimate.
+- The two rules that assume the estimate shrinks as $h^k$:
+  - the four-piece split is decided from the plain $|K - G|$ of the batch,
+    with today's threshold (Decision D, option 2);
+  - the `power_law` merge cutoff uses the exponent of the rescaled estimate.
 
 **Tech stack:** PyTorch, pytest, Sphinx.
 
@@ -160,17 +161,41 @@ per output component, and leaves the merge prediction unchanged.
      $50\varepsilon \int|f|$ after rescaling; PadaQuad's floor plan does not.
      Task 0 measures it (`chirp` at tight float64 tolerances). If it shows,
      raise it with the user rather than adding a guard here.
-6. **Exponent of the estimate.**
-   - New property `MethodClass.estimate_exponent -> float`:
-     `1.5 * error_exponent - 1` when `rescale_error`, else `error_exponent`.
-   - It is derived, not stored, so `error_exponent` stays the one source of
-     truth.
-   - It replaces `error_exponent` in the `power_law` cutoff (`base.py:3211`)
-     and in the four-piece threshold (`base.py:2347`).
-   - For gk21, $k = 21 \to 30.5$, so the four-piece split needs a ratio of
-     at least $2^{30.5} \approx 1.5\times10^{9}$. In the saturated branch the
-     estimate falls only 2–4× per halving, so four-piece splits become rare
-     and `split_rule="accelerate"` loses passes it saves today (Decision D).
+6. **The two rules that assume the estimate shrinks as $h^k$.**
+   - **The four-piece split** (`split_rule="accelerate"`, `base.py:2347`;
+     Decision D, option 2):
+     - It is decided from the *plain* ratio $|K-G|/\text{tol}$ of the batch,
+       with today's threshold $2^k$, $k$ = `error_exponent`.
+     - Accept-or-split still uses the rescaled ratio. A subinterval is split
+       in four when it fails the rescaled rule and its plain ratio is at
+       least $2^k$.
+     - **Why.** The rescaled estimate does not shrink at one rate. It falls by
+       about $2^{3k/2-1}$ per halving where the rules agree closely, but only
+       2–4× where it is capped at $R$. So no threshold on it fits both. The
+       plain estimate keeps today's $h^k$ behavior and today's measured
+       savings.
+     - **Why it is safe.** Where $\rho > 1.25\times10^{-7}$ the rescaled
+       estimate is at least the plain one (Eq. (1)). So a plain ratio of at
+       least $2^k$ predicts that both halves fail the rescaled rule too. The
+       exception, a well-resolved subinterval with a large plain ratio, needs
+       $R > 10^{13}\,\text{tol}$; Task 0 counts it.
+     - **What it needs.** The batch's plain $K - G$ alongside the rescaled
+       one: one more [N, D] field of `MethodOutput`, `plain_errors` (detached,
+       the same tensor when the method does not rescale), held only for the
+       batch, never recorded.
+     - **How.** The loop computes the plain ratio with `_compute_error_ratios`
+       on it, only when `split_rule="accelerate"` and the method rescales,
+       and passes it as `_adaptively_increase_mesh`'s `error_ratios`. That
+       argument decides only the four-piece split; the accept mask comes from
+       the rescaled ratio.
+     - The re-check's extra positions, Step 7 and `_get_optimal_mesh` halve,
+       as today.
+   - **The `power_law` merge cutoff** (`base.py:3211`) sums rescaled errors.
+     It uses a new derived property
+     `MethodClass.estimate_exponent -> float`: `1.5 * error_exponent - 1`
+     when `rescale_error`, else `error_exponent`. It is derived, not stored,
+     so `error_exponent` stays the one source of truth. Only this cutoff
+     uses it.
 7. **Merge prediction** (`_predict_merged_errors`, `base.py:3318`).
    - Today it applies four linear weight vectors (`_merged_pair_weights`) to
      the stored values, giving the merged $K$ and $K - G$. $R$ is not linear
@@ -192,6 +217,14 @@ per output component, and leaves the merge prediction unchanged.
 
 ## 4. Decisions for the user (at the gate after Task 0)
 
+Decided by the user on 2026-11-28, before Task 0:
+- A: on for the Gauss-Kronrod methods, with no switch.
+- B: Clenshaw-Curtis off unless Task 0 shows a gain as large as gk21's.
+- C: per output component.
+
+- D: option 2. Four-piece splits are decided from the plain ratio with
+  today's threshold $2^k$ (design item 6).
+
 - **A. Default.**
   - **Recommended:** on for the Gauss-Kronrod methods, with no switch, as in
     QUADPACK and SciPy. It changes every Gauss-Kronrod result (snapshots, the
@@ -204,12 +237,12 @@ per output component, and leaves the merge prediction unchanged.
 - **C. D > 1.**
   - **Recommended:** per component, as in design item 3.
   - **Alternative:** SciPy's norm-then-rescale, for the norm family only.
-- **D. `split_rule="accelerate"`.**
-  - **Recommended:** accept that it does fewer four-piece splits (measured in
-    Task 0), since the threshold derived from the rescaled exponent is the
-    honest one.
-  - **Alternative:** judge four-piece splits from the unscaled ratio, which
-    means recording both estimates.
+- **D. `split_rule="accelerate"`** (decided: option 2).
+  - Option 1, not taken: threshold $2^{3k/2-1}$ on the rescaled ratio. It is
+    safe, but four-piece splits almost stop, and most of accelerate's measured
+    savings go.
+  - Option 2, taken: the plain ratio with threshold $2^k$. It needs the
+    batch's plain estimate only while the batch is judged, not recorded.
 
 ## Global constraints
 
@@ -241,6 +274,10 @@ per output component, and leaves the merge prediction unchanged.
      corner integrand).
 5. **An ill-conditioned integrand at a tight float64 tolerance** (design
    item 5). Measured in Task 0; a test only if a fix is decided.
+6. **`split_rule="accelerate"` with `take_gradient=True`, and with the
+   re-check.** Expected: the plain ratio is computed for each batch the
+   loop judges, and the re-check's extra positions halve. Task 2 spy test,
+   parametrized over `take_gradient`.
 
 ---
 
@@ -260,8 +297,18 @@ per output component, and leaves the merge prediction unchanged.
       of the floor plan, and the cases of `accuracy-accidental-acceptance.md`;
     - tolerances: `atol` 1e-6, 1e-8, 1e-10 and `rtol` 1e-10;
     - float64 and float32, seeds 0–9;
-    - `split_rule` "halve" and "accelerate";
+    - `split_rule` "halve" and "accelerate". With "accelerate", the
+      four-piece split is decided from the plain ratio (option 2). The
+      monkeypatch keeps the plain estimate for this.
     - CPU on a compute node (project memory: timings only there).
+  - For "accelerate", also count:
+    - the runs where it evaluates more points than "halve" under the same
+      rescaled estimate;
+    - the same count today, without rescaling (2.0 measured 11 of 5,024 runs,
+      none with gk21, gk31 or cc33);
+    - passes, and four-piece splits per run.
+  - If option 2 makes accelerate cost more points than halving in more runs
+    than today, stop and report it to the user.
 - [ ] **Step 2:** Add the ill-conditioned check of design item 5:
   `sin(2e4 t^2)` and `chirp` at float64 `rtol` 1e-12 and 1e-13, before and
   after. Count runs that report `converged=True` with an error above the
@@ -320,24 +367,47 @@ per output component, and leaves the merge prediction unchanged.
     (`TPD_REGENERATE_SNAPSHOTS=1`).
 - [ ] **Step 5: Commit.**
 
-### Task 2: The exponent of the rescaled estimate
+### Task 2: The four-piece split from the plain ratio; the `power_law` exponent
 
-**Files:** `padaquad/quadrature/base.py:2347` and `:3211` and their
-docstrings (`base.py:328, 360, 901, 2236, 3175`);
-`tests/test_split_statistics.py`, `tests/test_prune_and_optimal.py`.
+**Files:**
+- `padaquad/results.py` (`MethodOutput.plain_errors`);
+- `padaquad/quadrature/base.py`:
+  - `_calculate_integral` (fills `plain_errors`);
+  - the loop's Step 4–5 (the plain ratio when `split_rule="accelerate"`);
+  - `:3211` (`power_law` uses `estimate_exponent`);
+  - the docstrings at `base.py:328, 360, 901, 2236, 3175`;
+- `tests/test_split_statistics.py`, `tests/test_prune_and_optimal.py`,
+  `tests/test_adaptive_steps.py`.
 
-- [ ] **Step 1: Failing test.** `test_four_piece_threshold_uses_estimate_exponent`:
-  for gk21 a failing subinterval with ratio `2**21` is halved, not split in
-  four; with ratio `2**31` it is split in four. Use `_adaptively_increase_mesh`
-  directly, as in `TestFourPieces`.
+**Interfaces:**
+- Consumes: Task 1's `_rescale_error`, `rescale_error` and
+  `estimate_exponent`.
+- Produces: `MethodOutput.plain_errors: Tensor` [N, D], equal to
+  `mesh_quadrature_errors` when the method does not rescale.
+
+- [ ] **Step 1: Failing tests**
+  - `test_four_piece_split_uses_the_plain_ratio`: gk21, accelerate, one
+    batch, with a spy on `_adaptively_increase_mesh`. The `error_ratios` it
+    receives equal the plain `|K-G| / tol` of the batch (recomputed from
+    `plain_errors`), not the rescaled ratios, while its `keep_mask` comes
+    from the rescaled ratios.
+  - `test_accelerate_points_with_rescaling`: sin(2e4 t), gk21, `atol=1e-11`,
+    seeds 0–4. `split_rule="accelerate"` evaluates fewer points and needs
+    fewer passes than `"halve"`, as today's
+    `test_split_statistics.py` test asserts without rescaling.
+  - `test_power_law_cut_uses_estimate_exponent`: `_merge_inputs` with
+    `merge_rule="power_law"` returns `remove_cut / 2**(1.5*21 - 1 - 1)` for
+    gk21 and `remove_cut / 2**(k - 1)` for dopri5.
 - [ ] **Step 2:** Run; expect FAIL.
-- [ ] **Step 3:** Replace `self.method.error_exponent` by
-  `self.method.estimate_exponent` in the two places. Write the derivation of
-  section 1 into `estimate_exponent`'s docstring, marked as PadaQuad's own.
-- [ ] **Step 4:** Run `tests/test_split_statistics.py -k accelerate` and
-  `tests/test_max_adaptive_splits.py`.
-  - Expected: "fewer passes on sin(2e4 t)" may fail (Decision D).
-  - Report to the user before changing any test.
+- [ ] **Step 3:** Implement design item 6.
+  - The four-piece threshold stays `2**self.method.error_exponent`.
+  - `power_law` uses `estimate_exponent`.
+  - Write the derivation of section 1 into `estimate_exponent`'s docstring,
+    marked as PadaQuad's own.
+- [ ] **Step 4:** Run `tests/test_split_statistics.py`,
+  `tests/test_max_adaptive_splits.py` and `tests/test_adaptive_steps.py`.
+  - Expected: the existing accelerate tests pass.
+  - Report any failure to the user before changing a test.
 - [ ] **Step 5: Commit.**
 
 ### Task 3: Merge prediction with the same estimator
@@ -429,7 +499,8 @@ docstrings (`base.py:328, 360, 901, 2236, 3175`);
   - the measured numbers of section 2 for the cases listed.
 - **Unsure:**
   - the cost and gain on cases not yet measured (Task 0);
-  - how much `split_rule="accelerate"` loses;
+  - how often option 2's four-piece split costs more points than halving
+    (Task 0 counts it);
   - the merge prediction's extra time;
   - whether the published ACM version's Table 3 equals arXiv v2.
 - **My reasoning, not from a source:**

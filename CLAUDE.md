@@ -511,10 +511,12 @@ machine-precision **rounding floor** (`_round_floor`, 50 eps |contribution|,
 on the tolerance) so refinement stops once a panel's error is at/below it. It
 is a stopping rule, not a measurement of rounding (far above it for integrands
 computed to full precision, far below for ill-conditioned ones), and
-`converged` does not count it (see the final check). The ratio helpers take
-the floor tensor (`_reduced_errors(e, floor)`,
-`_error_ratios_failure_fraction(abs_err, floor, ...)`), built in
-`_compute_error_ratios` (`finfo.tiny` when `mesh_quadratures` is None). The scheme is set at construction
+`converged` does not count it (see the final check). `mesh_quadratures=None`
+in `_compute_error_ratios` and its two helpers means no floor: `_floor_of`
+gives `finfo.tiny` instead of `_round_floor` (the floor is formed inside each
+helper, after the error's absolute value, so no extra [N, D] array is alive at
+once: `test_record_device_peak_at_the_end` caught a version that formed it
+first). The scheme is set at construction
 (`error_norm=`, `mesh_failure_tolerance=`) and overridable per call in
 `integrate()`. `_compute_error_ratios` dispatches to `_error_ratios_norm` /
 `_error_ratios_failure_fraction`; `_accept_reject_masks` turns the result into

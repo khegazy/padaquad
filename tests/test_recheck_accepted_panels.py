@@ -294,8 +294,7 @@ def test_recorded_subintervals_keep_their_reduced_errors(error_norm, absolute):
             or torch.equal(
                 kept,
                 solver._reduced_errors(
-                    record["mesh_quadrature_errors"],
-                    solver._round_floor(record["mesh_quadratures"]),
+                    record["mesh_quadrature_errors"], record["mesh_quadratures"]
                 ),
             )
         )

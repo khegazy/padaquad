@@ -568,9 +568,7 @@ def test_record_is_judged_by_the_numbers_it_was_accepted_with(
     )
     integral = q.sum(0)
     cum = None if absolute else torch.cumsum(q, 0)
-    reduced = (
-        None if s._is_failure_fraction else s._reduced_errors(e, s._round_floor(q))
-    )
+    reduced = None if s._is_failure_fraction else s._reduced_errors(e, q)
     batch = s._compute_error_ratios(e, q, cum, integral, reduced_errors=reduced)
     batch_masks = s._accept_reject_masks(batch[0], batch[2])
     record = {"mesh_quadratures": q, "mesh_quadrature_errors": e}

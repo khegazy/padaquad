@@ -281,10 +281,10 @@ def test_converged_matches_a_hand_computed_tolerance_check(
     absolute, take_gradient, cap, seed
 ):
     """An independent oracle for converged (D = 1, "2" norm): every step's
-    |error| is below max(atol, rtol*|reference|, 50*eps*|step integral|), with
-    reference the final integral without y0 (absolute mode) or the final
-    running integral through the step (cumulative mode). Several batches, so
-    the running integral drifts."""
+    |error| is below the requested max(atol, rtol*|reference|), with reference
+    the final integral without y0 (absolute mode) or the final running integral
+    through the step (cumulative mode); the rounding floor does not count.
+    Several batches, so the running integral drifts."""
     atol, rtol = 1e-12, 1e-6
     solver = adaptive_quadrature(
         sampling_type=steps.ADAPTIVE_UNIFORM,
@@ -313,10 +313,7 @@ def test_converged_matches_a_hand_computed_tolerance_check(
         reference = torch.abs(out.integral - out.y0)
     else:
         reference = torch.abs(torch.cumsum(q, 0))
-    tol = torch.maximum(
-        torch.clamp(rtol * reference, min=atol),
-        50.0 * torch.finfo(torch.float64).eps * torch.abs(q),
-    )
+    tol = torch.clamp(rtol * reference, min=atol)
     assert out.converged is bool((err / tol < 1).all())
 
 
@@ -1021,3 +1018,162 @@ def test_accelerate_bound_and_parameter_gradients(take_gradient):
     assert math.isclose(float(b.grad), 2 * math.sin(1.8e4), rel_tol=1e-9)
     exact = (math.cos(2.0e3) - math.cos(1.8e4)) / 2.0e4
     assert math.isclose(float(w.grad), exact, rel_tol=1e-6, abs_tol=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# converged judges the requested tolerance, not the rounding floor
+# ---------------------------------------------------------------------------
+
+_MESH4 = torch.linspace(0.0, 1.0, 5).unsqueeze(-1)
+
+
+def _floor_limited(out, atol, dtype):
+    """Mask of the subintervals whose error estimate is at least atol but below
+    the rounding floor 50 * eps * |contribution| (accepted by the floor)."""
+    e, q = out.mesh_quadrature_errors.abs(), out.mesh_quadratures.abs()
+    return ((e >= atol) & (e < 50 * torch.finfo(dtype).eps * q)).any(-1)
+
+
+@pytest.mark.parametrize("absolute", [True, False], ids=["absolute", "cumulative"])
+@pytest.mark.parametrize("error_norm", ["2", "failure_fraction"])
+@pytest.mark.parametrize("take_gradient", TAKE_GRADIENT_VALUES, ids=TAKE_GRADIENT_IDS)
+def test_floor_limited_subinterval_is_not_converged(
+    caplog, take_gradient, error_norm, absolute
+):
+    """float32 exp on 4 subintervals at atol = 1e-12: each error estimate
+    (about 1e-8, rounding) is above atol and below the rounding floor (about
+    1.5e-6), so the loop accepts every subinterval through the floor. The
+    requested tolerance is not met, so the call is not converged, and nothing
+    is refined."""
+    theta = torch.tensor(1.0, requires_grad=True)
+    solver = adaptive_quadrature(
+        "uniform",
+        "gk21",
+        atol=1e-12,
+        rtol=0.0,
+        device="cpu",
+        dtype=torch.float32,
+        error_norm=error_norm,
+        use_absolute_error_ratio=absolute,
+    )
+    with caplog.at_level(logging.WARNING, logger="padaquad.quadrature.base"):
+        out, _ = solver.integrate(
+            lambda t: torch.exp(theta * t),
+            mesh=_MESH4.float(),
+            take_gradient=take_gradient,
+        )
+    assert bool(_floor_limited(out, 1e-12, torch.float32).any())  # precondition
+    assert out.converged is False
+    assert len(out.h) == 4
+    (message,) = _warning_messages(caplog)
+    assert "rounding floor" in message
+    assert "float64" in message
+
+
+def test_float64_reachable_tolerance_unchanged():
+    """float64 exp at atol = 1e-15: the estimates meet atol, as before."""
+    out, _ = integrate(
+        torch.exp, "gk21", atol=1e-15, rtol=0.0, device="cpu", mesh=_MESH4.double()
+    )
+    assert out.converged is True
+
+
+def test_zero_tolerance_is_not_converged_and_finite(caplog):
+    """atol = rtol = 0: every subinterval with a nonzero error estimate fails
+    the requested tolerance (the rounding floor accepted it), and none is
+    reported as non-finite: a zero tolerance is not a division by zero."""
+    message = _warning_of(caplog, "gk21", torch.exp, atol=0.0, mesh=_MESH4.double())
+    assert "rounding floor" in message
+    assert "(a NaN/Inf error estimate or tolerance): 0." in message
+
+
+def test_zero_component_failure_fraction_converges(caplog):
+    """failure_fraction with atol = 0 and an output component that is
+    identically 0: its error estimate is exactly 0, which meets a zero
+    tolerance. (Before, 0 / 0 made every subinterval non-finite.)"""
+    solver = adaptive_quadrature(
+        "uniform",
+        "gk21",
+        atol=0.0,
+        rtol=1e-8,
+        device="cpu",
+        error_norm="failure_fraction",
+    )
+    torch.manual_seed(0)
+    with caplog.at_level(logging.WARNING, logger="padaquad.quadrature.base"):
+        out, _ = solver.integrate(
+            lambda t: torch.cat([torch.exp(t), 0.0 * t], dim=-1),
+            mesh_init=T_INIT,
+            mesh_final=T_FINAL,
+        )
+    assert out.converged is True
+    assert _warning_messages(caplog) == []
+
+
+def test_atol_zero_integral_near_zero_names_atol(caplog):
+    """sin(2 pi t) on [0, 1] in float64 with atol = 0: rtol * |I| is about
+    1e-25, which no subinterval meets; only atol can help, so the warning
+    offers atol and not rtol."""
+    solver = adaptive_quadrature("uniform", "gk21", atol=0.0, rtol=1e-8, device="cpu")
+    torch.manual_seed(0)
+    with caplog.at_level(logging.WARNING, logger="padaquad.quadrature.base"):
+        out, _ = solver.integrate(
+            lambda t: torch.sin(2 * math.pi * t), mesh_init=T_INIT, mesh_final=T_FINAL
+        )
+    assert out.converged is False
+    (message,) = _warning_messages(caplog)
+    assert "atol to at least" in message
+    assert "rtol to at least" not in message
+
+
+def test_floor_limited_and_nonfinite_both_named(caplog):
+    """A NaN in one output component of the last subinterval, in cumulative
+    mode (in absolute mode the NaN integral makes every tolerance NaN): the
+    other subintervals are floor-limited, and both remedies are named."""
+    solver = adaptive_quadrature(
+        "uniform",
+        "gk21",
+        atol=1e-12,
+        rtol=0.0,
+        device="cpu",
+        dtype=torch.float32,
+        error_norm="failure_fraction",
+        use_absolute_error_ratio=False,
+    )
+    with caplog.at_level(logging.WARNING, logger="padaquad.quadrature.base"):
+        out, _ = solver.integrate(
+            lambda t: torch.cat(
+                [torch.exp(t), torch.where(t > 0.9, torch.nan, torch.exp(t))], dim=-1
+            ),
+            mesh=_MESH4.float(),
+            runtime_checks=False,
+        )
+    assert out.converged is False
+    (message,) = _warning_messages(caplog)
+    assert "rounding floor" in message
+    assert "refining cannot remove it" in message
+
+
+def test_corner_float32_floor_limited_seeds():
+    """The popcornn-shaped case: |100 pi cos(pi t + 0.7)| (one corner) in
+    float32 at atol = 1e-6, seeds 0-9. Every seed with a subinterval accepted
+    through the rounding floor is not converged; at least one seed has one."""
+    atol = 1e-6
+    lo = torch.tensor([0.0], dtype=torch.float32)
+    hi = torch.tensor([1.0], dtype=torch.float32)
+    limited = []
+    for seed in range(10):
+        torch.manual_seed(seed)
+        out, _ = integrate(
+            lambda t: torch.abs(100 * math.pi * torch.cos(math.pi * t + 0.7)),
+            "gk21",
+            atol=atol,
+            rtol=0.0,
+            device="cpu",
+            mesh_init=lo,
+            mesh_final=hi,
+        )
+        if bool(_floor_limited(out, atol, torch.float32).any()):
+            limited.append(out.converged)
+    assert limited
+    assert not any(limited)

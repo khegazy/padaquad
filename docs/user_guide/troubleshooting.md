@@ -46,8 +46,10 @@ a warning with the size of the error is logged. Common causes:
   $50\,\varepsilon$ times its contribution ({ref}`ug-error-control`), so a
   subinterval can be accepted while its estimate is still above the
   requested tolerance; in float32 the floor is about $6\times10^{-6}$ of the
-  contribution. The warning names these subintervals and the smallest `atol`
-  (and `rtol`, when one can help) they meet. Calling again with `state=`
+  contribution. The warning counts these subintervals and gives an `atol`
+  above which they all pass, their largest error estimate (and the matching
+  `rtol`, when the integral is large enough for one to help). Calling again
+  with `state=`
   gives the same result: loosen the tolerance, or integrate in float64. With
   `atol=0` and an integral (or, in cumulative mode, a running integral) near
   zero, `rtol` times it is far below any rounding level, and only `atol`

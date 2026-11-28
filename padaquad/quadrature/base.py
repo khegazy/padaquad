@@ -1903,10 +1903,9 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         accepted with (the record's ``reduced_errors``), so only the tolerance
         can change its decision. Without it (``use_floor=False``) a subinterval
         must meet the requested tolerance itself: the final ``converged``
-        check. The floor is then the dtype's smallest normal number, so a zero
-        tolerance is met by an error of exactly 0 and failed by any other, and
-        a subinterval is non-finite only through a NaN or Inf error estimate or
-        tolerance (see ``_compute_error_ratios``).
+        check. The floor is then ``_no_floor``'s, so a zero tolerance is met by
+        an error of exactly 0 and failed by any larger one, and a subinterval
+        is non-finite only through a NaN or Inf error estimate or tolerance.
 
         Parameters
         ----------
@@ -1941,14 +1940,9 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                 cum_mesh_quadratures = torch.cumsum(mesh_quadratures, dim=0)
             if reduced_errors is not None:
                 # The recorded reduced error, with the floor column replaced
-                # by the smallest normal number (no [N, D] array reduced again)
+                # by no floor (no [N, D] array reduced again)
                 reduced_errors = torch.stack(
-                    [
-                        reduced_errors[:, 0],
-                        torch.full_like(
-                            reduced_errors[:, 1], torch.finfo(self.dtype).tiny
-                        ),
-                    ],
+                    [reduced_errors[:, 0], self._no_floor(reduced_errors[:, 0])],
                     dim=-1,
                 )
         error_ratios, _, error_ratios_per_dim = self._compute_error_ratios(
@@ -2168,8 +2162,8 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         )
         comp = int(torch.argmax(relative))
         if bool(finite_fails.any()):
-            # With atol = rtol = 0 the ratio divides by the smallest normal
-            # number (see _compute_error_ratios); report it as what it is.
+            # With atol = rtol = 0 the ratio divides by _no_floor's floor;
+            # report it as what it is.
             worst = (
                 float(final_ratios[finite_fails].max())
                 if self.atol > 0 or self.rtol > 0
@@ -2185,28 +2179,35 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         )
         remedies = []
         if bool(floor_limited.any()):
-            # The smallest atol each floor-limited subinterval would meet: its
-            # rounding floor, reduced as the loop reduces it (the norm, or the
-            # largest component for failure_fraction).
-            floors = self._round_floor(record["mesh_quadratures"][floor_limited])
+            # The atol above which every floor-limited subinterval passes: their
+            # largest error estimate, as the tolerance meets it (the norm, or
+            # the largest component for failure_fraction). rtol is offered
+            # only in absolute mode (norm family), and only when the integral
+            # is above the rounding of its own sum, eps * R(sum |s_k|): an
+            # integral at that level (exactly 0, or the noise left when the
+            # contributions cancel) gives rtol nothing to scale.
+            limited_errors = abs_errors[floor_limited]
             needed = float(
-                floors.amax(dim=-1).max()
+                limited_errors.amax(dim=-1).max()
                 if self._is_failure_fraction
-                else self._reduce_norm(floors).max()
+                else self._reduce_norm(limited_errors).max()
             )
-            rtol_needed = (
-                needed / float(self._reduce_norm(abs_integral))
-                if self.use_absolute_error_ratio and not self._is_failure_fraction
-                else math.inf
-            )
+            rtol_needed = math.inf
+            if self.use_absolute_error_ratio and not self._is_failure_fraction:
+                integral_size = float(self._reduce_norm(abs_integral))
+                sum_size = float(
+                    self._reduce_norm(record["mesh_quadratures"].detach().abs().sum(0))
+                )
+                if integral_size > torch.finfo(self.dtype).eps * sum_size:
+                    rtol_needed = needed / integral_size
             remedies.append(
                 f"for the {int(floor_limited.sum())} failing subintervals whose "
                 "error estimate is below the rounding floor of "
                 f"{str(self.dtype).removeprefix('torch.')} "
                 "(50*eps*|contribution|) but not below the tolerance, PadaQuad "
                 "stops refining at that floor and another call from the state "
-                f"does not help: loosen atol to at least {needed:.3g}"
-                + (f" or rtol to at least {rtol_needed:.3g}" if rtol_needed < 1 else "")
+                f"does not help: raise atol above {needed:.3g}"
+                + (f" or rtol above {rtol_needed:.3g}" if rtol_needed < 1 else "")
                 + (", or integrate in float64" if self.dtype == torch.float32 else "")
             )
         if bool(capped.any()):
@@ -4284,37 +4285,43 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         eps = torch.finfo(self.dtype).eps
         return 50.0 * eps * torch.abs(mesh_quadratures)
 
-    def _floor_of(
-        self, mesh_quadratures: torch.Tensor | None, like: torch.Tensor
-    ) -> torch.Tensor:
+    def _no_floor(self, errors: torch.Tensor) -> torch.Tensor:
         """
-        Return the rounding floor of each element, or the floor for no floor.
+        Return the floor that stands for no rounding floor: tiny, never zero.
 
-        With contributions, ``_round_floor`` of them. Without (None), the
-        dtype's smallest normal number for every element, not 0: a zero
-        tolerance then divides by it, so an error of exactly 0 meets it and
-        any other error fails, and no ratio is 0/0 or x/0 (a ratio is
-        non-finite only through a NaN or Inf error or tolerance). It leaves
-        every tolerance at least that large as it is. The final ``converged``
+        A zero tolerance divided by 0 would make every ratio 0/0 or x/0. This
+        floor is the dtype's smallest normal number, raised to
+        ``2 |error| / max`` (``max`` the largest finite number) where that is
+        larger, so that
+
+        - an error of exactly 0 (or below the smallest normal number) meets a
+          zero tolerance, and any larger error fails it;
+        - the ratio ``|error| / floor`` stays at most ``max / 2``, finite for
+          every finite error (with the smallest normal number alone, an error
+          above about 4 overflowed to Inf and was taken for a NaN/Inf one);
+        - a NaN or Inf error gives a NaN or Inf floor and ratio, so it is still
+          found as non-finite.
+
+        Every tolerance larger than it is unchanged. The final ``converged``
         check judges this way (``_record_error_check`` with
-        ``use_floor=False``).
+        ``use_floor=False``; ``mesh_quadratures=None`` in
+        ``_compute_error_ratios``).
 
         Parameters
         ----------
-        mesh_quadratures : torch.Tensor or None
-            Contribution of each subinterval, or None. Shape: [N, D].
-        like : torch.Tensor
-            An array of the shape, dtype and device of the result (the error
-            estimates), used when ``mesh_quadratures`` is None. Shape: [N, D].
+        errors : torch.Tensor
+            Error estimates the floor is for: [N, D] elements, or the norm
+            family's reduced errors [N].
 
         Returns
         -------
         torch.Tensor
-            Floor of each element. Shape: [N, D].
+            Floor of each error, of its shape.
         """
-        if mesh_quadratures is None:
-            return torch.full_like(like, torch.finfo(self.dtype).tiny)
-        return self._round_floor(mesh_quadratures)
+        # A callable norm may reduce to integers: their floor is in the
+        # solver's dtype.
+        finfo = torch.finfo(torch.promote_types(errors.dtype, self.dtype))
+        return torch.clamp(torch.abs(errors) * (2.0 / finfo.max), min=finfo.tiny)
 
     def _compute_error_ratios(
         self,
@@ -4349,10 +4356,9 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             Contribution of each subinterval (``s_k``), used for the rounding
             floor and, in cumulative mode without ``cum_mesh_quadratures``,
             the running integral (then in mesh order). [N, D]. None gives no
-            rounding floor: the floor is then the dtype's smallest normal
-            number (``torch.finfo(dtype).tiny``), so a zero tolerance is met
-            by an error of exactly 0 and failed by any other, without a
-            division by zero.
+            rounding floor: the floor is then ``_no_floor``'s, so a zero
+            tolerance is met by an error of exactly 0 and failed by any larger
+            one, without a division by zero or an overflow.
         cum_mesh_quadratures : torch.Tensor or None
             Precomputed running integral through each subinterval [N, D]
             (cumulative mode only).
@@ -4396,7 +4402,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                 raise ValueError("Must give mesh_quadratures or cum_mesh_quadratures")
             cum_mesh_quadratures = torch.cumsum(mesh_quadratures, dim=0)
         # mesh_quadratures None (no rounding floor) reaches both helpers, which
-        # then use a floor of the dtype's smallest normal number (_floor_of).
+        # then use _no_floor.
         if self._is_failure_fraction:
             return self._error_ratios_failure_fraction(
                 torch.abs(mesh_quadrature_errors),
@@ -4437,7 +4443,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             Error estimate of each subinterval. Shape: [N, D].
         mesh_quadratures : torch.Tensor or None
             Contribution of each subinterval, for the rounding floor; None for
-            no floor (``_floor_of``). Shape: [N, D].
+            no floor (``_no_floor`` of the errors). Shape: [N, D].
 
         Returns
         -------
@@ -4445,15 +4451,15 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             ``R(abs(e[k]))`` and ``R(floor[k])`` of each subinterval. Shape:
             [N, 2].
         """
-        return torch.stack(
-            [
-                self._reduce_norm(torch.abs(mesh_quadrature_errors)),
-                self._reduce_norm(
-                    self._floor_of(mesh_quadratures, mesh_quadrature_errors)
-                ),
-            ],
-            dim=-1,
+        reduced = self._reduce_norm(torch.abs(mesh_quadrature_errors))
+        # Without contributions the floor is that of the reduced error itself
+        # (the norm of an array of tiny numbers can underflow to 0).
+        floor = (
+            self._no_floor(reduced)
+            if mesh_quadratures is None
+            else self._reduce_norm(self._round_floor(mesh_quadratures))
         )
+        return torch.stack([reduced, floor], dim=-1)
 
     def _error_ratios_norm(
         self,
@@ -4496,7 +4502,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         then has an error ratio of about 1 or less and is accepted instead of
         being split forever, which matters when the requested tolerance is
         below what the dtype can resolve. The final ``converged`` check judges
-        without it (its floor is the smallest normal number), so such a
+        without it (``_no_floor``), so such a
         subinterval makes the call not converged.
 
         Parameters
@@ -4582,7 +4588,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             Absolute error estimate of each subinterval. Shape: [N, D].
         mesh_quadratures : torch.Tensor | None
             Contribution of each subinterval, for the rounding floor; None for
-            no floor (``_floor_of``). Shape: [N, D].
+            no floor (``_no_floor`` of the errors). Shape: [N, D].
         cum_mesh_quadratures : torch.Tensor | None
             Running integral through each subinterval (cumulative mode;
             required there). Shape: [N, D].
@@ -4610,7 +4616,11 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             error_tol_2steps = error_tol[1:]
 
         # torch.maximum broadcasts the [D] or [N, D] tolerance with the floor.
-        floor = self._floor_of(mesh_quadratures, abs_err)  # [N, D]
+        floor = (
+            self._no_floor(abs_err)
+            if mesh_quadratures is None
+            else self._round_floor(mesh_quadratures)
+        )  # [N, D]
         ratio = abs_err / torch.maximum(error_tol, floor)  # [N, D]
         finite = torch.isfinite(ratio)
         failed = (ratio >= 1.0) & finite

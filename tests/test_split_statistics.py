@@ -1122,8 +1122,8 @@ def test_atol_zero_integral_near_zero_names_atol(caplog):
         )
     assert out.converged is False
     (message,) = _warning_messages(caplog)
-    assert "atol to at least" in message
-    assert "rtol to at least" not in message
+    assert "raise atol above" in message
+    assert "rtol above" not in message
 
 
 def test_floor_limited_and_nonfinite_both_named(caplog):
@@ -1240,3 +1240,80 @@ def test_failure_fraction_resolution_respects_mesh_failure_tolerance(
         mesh=_MESH4.float(),
     )
     assert out.converged is converged
+
+
+# ---------------------------------------------------------------------------
+# Edge cases of judging without the floor (review of 2026-11-28)
+# ---------------------------------------------------------------------------
+
+
+def test_floor_limited_with_zero_integral_does_not_raise(caplog):
+    """t**3 on [-1, 0, 1] integrates to exactly 0 in float64, so no rtol can
+    help: the warning offers atol only (it divided by |I| = 0 and raised)."""
+    solver = adaptive_quadrature("uniform", "gk21", atol=0.0, rtol=1e-8, device="cpu")
+    with caplog.at_level(logging.WARNING, logger="padaquad.quadrature.base"):
+        out, _ = solver.integrate(
+            lambda t: t**3,
+            mesh=torch.tensor([[-1.0], [0.0], [1.0]], dtype=torch.float64),
+        )
+    assert float(out.integral) == 0.0  # precondition
+    assert out.converged is False
+    (message,) = _warning_messages(caplog)
+    assert "raise atol above" in message
+    assert "rtol above" not in message
+
+
+@pytest.mark.parametrize("error_norm", ["2", "failure_fraction"])
+def test_zero_tolerance_large_errors_are_finite(caplog, error_norm):
+    """1e20 * exp(t) with atol = rtol = 0: error estimates above 4 divided by
+    the smallest normal number overflowed to Inf and were reported as
+    non-finite; they are finite failures (floor-limited)."""
+    solver = adaptive_quadrature(
+        "uniform", "gk21", atol=0.0, rtol=0.0, device="cpu", error_norm=error_norm
+    )
+    torch.manual_seed(0)
+    with caplog.at_level(logging.WARNING, logger="padaquad.quadrature.base"):
+        out, _ = solver.integrate(
+            lambda t: 1e20 * torch.exp(t), mesh_init=T_INIT, mesh_final=T_FINAL
+        )
+    assert bool((out.mesh_quadrature_errors.abs() > 4).any())  # precondition
+    assert out.converged is False
+    (message,) = _warning_messages(caplog)
+    assert "(a NaN/Inf error estimate or tolerance): 0." in message
+    assert "rounding floor" in message
+    assert "nan" not in message
+
+
+def test_no_floor_reduced_errors_are_finite():
+    """_reduced_errors without contributions (no floor) under the "2" norm:
+    the floor column is positive, so a zero tolerance divides by it (the
+    norm of an array of the smallest normal number underflowed to 0)."""
+    solver = adaptive_quadrature("uniform", "gk21", atol=0.0, rtol=0.0, device="cpu")
+    e = torch.tensor([[0.0, 0.0], [1e-3, 2e-3]], dtype=torch.float64)
+    reduced = solver._reduced_errors(e, None)
+    assert bool((reduced[:, 1] > 0).all())
+    ratios, _, _ = solver._compute_error_ratios(
+        e, None, None, torch.ones(2, dtype=torch.float64), reduced_errors=reduced
+    )
+    assert torch.isfinite(ratios).all()
+    assert float(ratios[0]) == 0.0
+    assert float(ratios[1]) >= 1.0
+
+
+def test_floor_limited_remedy_gives_the_largest_error(caplog):
+    """The atol the floor-limited remedy names is just what they need: their
+    largest error estimate (it named their largest rounding floor, up to 200
+    times more). sin(2 pi t) in float64 at atol = 0, rtol = 1e-8."""
+    solver = adaptive_quadrature("uniform", "gk21", atol=0.0, rtol=1e-8, device="cpu")
+    torch.manual_seed(0)
+    with caplog.at_level(logging.WARNING, logger="padaquad.quadrature.base"):
+        out, _ = solver.integrate(
+            lambda t: torch.sin(2 * math.pi * t), mesh_init=T_INIT, mesh_final=T_FINAL
+        )
+    e = out.mesh_quadrature_errors.abs()[:, 0]
+    q = out.mesh_quadratures.abs()[:, 0]
+    tol = 1e-8 * float(out.integral.abs())
+    limited = (e >= tol) & (e < 50 * torch.finfo(torch.float64).eps * q)
+    assert bool(limited.any())  # precondition
+    (message,) = _warning_messages(caplog)
+    assert f"raise atol above {float(e[limited].max()):.3g}" in message

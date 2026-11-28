@@ -421,17 +421,18 @@ is a boolean array where `True` means the panel still needs evaluation.
    judge every recorded step against the final integral with
    `_record_error_check` (the same helper the in-loop re-check uses) twice:
    `converged` from `use_floor=False` (the requested tolerance alone; the
-   floor is then `torch.finfo(dtype).tiny`, so a zero tolerance divides by it:
-   an error of exactly 0 passes, any other fails, and non-finite means a real
-   NaN/Inf), and the loop's rule (with the floor) to tell floor-limited steps
+   floor is then `_no_floor`'s, `max(tiny, 2 |e| / finfo.max)`, so a zero
+   tolerance divides by it: an error of exactly 0 passes, any larger one fails,
+   no finite error overflows, and non-finite means a real NaN/Inf), and the loop's rule (with the floor) to tell floor-limited steps
    (fail without the floor, pass with it); `converged` is also False when
    `_below_resolution` (the tolerance below the unit roundoff of the
    integral, `max(atol, rtol R(|I|)) < R(eps/2 |I|)`; for `failure_fraction`
    the fraction of such components over `mesh_failure_tolerance`), all in the
    one read of the device. `_warn_not_converged` logs when it is `False` (a
    NaN/Inf error counts as failing; its remedies depend on why each failing
-   subinterval was accepted: through the rounding floor (the smallest `atol`
-   they meet, `rtol` only when it can help, float64; `state=` does not help),
+   subinterval was accepted: through the rounding floor (counted; atol above
+   their largest error estimate, `rtol` only in absolute mode when |I| is above
+   eps times the norm of sum |s_k|, float64; `state=` does not help),
    else, from `_splittable` with and without the cap: too narrow to halve
    (named by place; no `state=`), at the cap, or refinable; with
    `_below_resolution` the message starts with the resolution, and is only
@@ -512,8 +513,9 @@ on the tolerance) so refinement stops once a panel's error is at/below it. It
 is a stopping rule, not a measurement of rounding (far above it for integrands
 computed to full precision, far below for ill-conditioned ones), and
 `converged` does not count it (see the final check). `mesh_quadratures=None`
-in `_compute_error_ratios` and its two helpers means no floor: `_floor_of`
-gives `finfo.tiny` instead of `_round_floor` (the floor is formed inside each
+in `_compute_error_ratios` and its two helpers means no floor: `_no_floor`
+(of the errors, or of the reduced error for the norm family) instead of
+`_round_floor` (the floor is formed inside each
 helper, after the error's absolute value, so no extra [N, D] array is alive at
 once: `test_record_device_peak_at_the_end` caught a version that formed it
 first). The scheme is set at construction

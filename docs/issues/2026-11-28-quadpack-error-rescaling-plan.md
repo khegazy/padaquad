@@ -441,7 +441,80 @@ list; `_adaptively_increase_mesh`, which filters `MethodOutput` fields by
 - [ ] **Step 4:** Ask the user whether to re-run the performance benchmark.
 - [ ] **Step 5:** An adversarial review of the branch.
 
-## 5. Measurements (Task 0 writes here)
+## 5. Measurements (Task 0, 2026-11-28)
+
+34,440 runs on one CPU node (nid200480), the grid of Task 0 (19 integrands with
+exact integrals; 5 tolerances per dtype; seeds 0–4; `max_adaptive_splits=30`;
+a budget of 5e7 points; branch `floor_convergence` at `6c26cf8`). Scripts and
+raw results: `$SCRATCH/padaquad_rescale/` (`task0.py`, `aggregate.py`,
+`out/*.jsonl`, `tables.md`). "Over tol": error above the requested tolerance.
+"False converged": `converged=True` with the error above it. Points relative to
+the plain estimate on the same run.
+
+### 5.1 Halving, per method and dtype
+
+| method | dtype | variant | over tol | false converged | not converged, error ≤ tol | over budget | median points | total points |
+|---|---|---|---|---|---|---|---|---|
+| gk7 | float64 | plain / E1 / E2 | 76 / 59 / 58 | 73 / 56 / 55 | 0 / 3 / 3 | 0 / 0 / 0 | 1 / 1.000 / 1.018 | 1 / 0.768 / 1.044 |
+| gk15 | float64 | plain / E1 / E2 | 65 / 35 / 35 | 55 / 29 / 25 | 0 / 3 / 3 | 0 / 0 / 0 | 1 / 1.000 / 1.000 | 1 / 0.419 / 1.019 |
+| gk21 | float64 | plain / E1 / E2 | 49 / 30 / 30 | 39 / 25 / 20 | 0 / 2 / 2 | 0 / 0 / 0 | 1 / 1.000 / 1.000 | 1 / 0.297 / 1.013 |
+| gk31 | float64 | plain / E1 / E2 | 53 / 34 / 32 | 43 / 29 / 22 | 0 / 3 / 3 | 0 / 0 / 0 | 1 / 1.000 / 1.000 | 1 / 0.231 / 1.010 |
+| cc17 | float64 | plain / E1 / E2 | 44 / 28 / 27 | 39 / 23 / 22 | 0 / 3 / 3 | 0 / 0 / 0 | 1 / 1.000 / 1.000 | 1 / 0.482 / 1.022 |
+| cc33 | float64 | plain / E1 / E2 | 42 / 26 / 24 | 32 / 21 / 14 | 0 / 2 / 2 | 0 / 0 / 0 | 1 / 1.000 / 1.000 | 1 / 0.293 / 1.015 |
+| gk7 | float32 | plain / E1 = E2 | 161 / 98 | 119 / 67 | 12 / 19 | 0 / 10 | 1 / 1.281 | 1 / 3.340 |
+| gk15 | float32 | plain / E1 = E2 | 150 / 70 | 110 / 43 | 8 / 16 | 5 / 15 | 1 / 1.190 | 1 / 2.745 |
+| gk21 | float32 | plain / E1 = E2 | 144 / 72 | 105 / 39 | 9 / 16 | 5 / 15 | 1 / 1.181 | 1 / 2.768 |
+| gk31 | float32 | plain / E1 = E2 | 128 / 64 | 88 / 31 | 9 / 12 | 5 / 15 | 1 / 1.129 | 1 / 2.836 |
+| cc17 | float32 | plain / E1 = E2 | 148 / 71 | 108 / 42 | 4 / 14 | 5 / 15 | 1 / 1.235 | 1 / 2.714 |
+| cc33 | float32 | plain / E1 = E2 | 131 / 65 | 90 / 33 | 8 / 11 | 5 / 15 | 1 / 1.211 | 1 / 2.725 |
+
+(450 runs per row, 465 for gk21 with `many_outputs`.) In float32, E1 and E2
+give identical results in every run: Eq. (1) never lowered a float32 estimate
+on this grid, as section 2.1 predicts.
+
+**False `converged=True` that rescaling creates** (the run was right under the
+plain estimate): E1 float64 30, E1 float32 11, **E2 float64 0**, E2 float32 11.
+E1's float64 cases are the shrink of section 2.1, for example sin(2e4 t) at
+`rtol` 1e-13 with gk21 in all 5 seeds (error/tol 267 to 1,410, against
+`converged=False` with the plain estimate). Without new ones, E2 still removes
+about half of today's false `converged=True` in float64 (gk21: 39 → 20).
+
+### 5.2 Accelerate against halve, with the same estimate (float64)
+
+| method | plain (today) | E1 opt0 | E1 opt2 | E2 opt0 | E2 opt2 |
+|---|---|---|---|---|---|
+| gk7 | 18 worse, total 0.778 | 33, 0.801 | 34, 0.840 | 21, 0.783 | 17, 0.784 |
+| gk15 | 4, 0.911 | 6, 0.830 | 7, 0.840 | 5, 0.911 | 4, 0.912 |
+| gk21 | 0, 0.956 | 2, 0.871 | 1, 0.876 | 0, 0.954 | 0, 0.956 |
+| gk31 | 0, 0.981 | 2, 0.939 | 0, 0.930 | 0, 0.979 | 0, 0.982 |
+
+("worse": runs where accelerate evaluates more points than halve; total:
+accelerate's points over halve's.) With E2 in float64 both options keep
+today's savings; option 0 needs no new code. In float32, option 0 is worse than
+halve in more runs (gk7 45, gk15 16) than option 2 (17, 6).
+
+### 5.3 What the numbers say (our reading)
+
+- **float32: rescaling should not be used.** It halves the over-tolerance
+  runs but costs 2.7 to 3.3 times the points in total, 1.13 to 1.28 times in
+  median, adds 10 runs over the 5e7-point budget, and adds false
+  `converged=True` (11) and false `converged=False` (7 to 8 per method).
+- **float64: E2 (inflate-only) is the candidate.** Over-tolerance runs fall by
+  24 % (gk7) to 46 % (gk15), false `converged=True` by 25 % to 56 %, at a total
+  cost of +1 % to +4 % points and no change in the median, and it creates no
+  new false `converged=True`. E1 is cheaper (0.23 to 0.77 of the points) only
+  because it shrinks estimates, which is what creates its 30 false
+  `converged=True`.
+- **Decision B's criterion, applied to float64 E2** (drop in over-tolerance
+  runs at least gk21's 38.8 %, median cost at most gk21's, no new false
+  `converged=True`): gk15 (46 %), gk31 (40 %) and cc33 (43 %) pass; cc17
+  (38.6 %) misses by 0.2 points; gk7 (24 %) fails. The criterion is sharper
+  than the data's resolution here.
+- **Decision D:** with E2 in float64, options 0 and 2 are equal to within one
+  run; option 0 needs no code.
+- **The 3 to 2 "not converged, error ≤ tol" float64 runs** under E1 and E2 are
+  inflated estimates above a tolerance the true error meets: the cost side of
+  Gonnet's false negatives.
 
 ## 6. Confidence
 

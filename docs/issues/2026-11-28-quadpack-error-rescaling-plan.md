@@ -2,9 +2,10 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-Status: plan, not started (2026-11-28, PadaQuad 2.1.0, `aa4c728`). Carry out
-`2026-11-27-rounding-floor-convergence-plan.md` first. Task 0 ends at a gate
-where the user decides the scope (section 4) before any code changes.
+Status (2026-11-28): revised after an adversarial review (section 7), on
+branch `floor_convergence` (base `3c3e628`, the floor plan done). Task 0 ends
+at a gate: the review re-opened decision A and added decisions E and F
+(section 4); no library code changes before the user decides.
 
 **Goal:** For the Gauss-Kronrod methods, replace the error estimate
 $|K - G|$ with QUADPACK's rescaled estimate. That estimate is much less often
@@ -17,10 +18,11 @@ too small at corners, jumps and other features the rule does not resolve.
 - The merge prediction of the optimal mesh applies the same estimator to the
   interpolated values, so a merge is predicted by the rule that will judge the
   merged subinterval.
-- The two rules that assume the estimate shrinks as $h^k$:
-  - the four-piece split is decided from the plain $|K - G|$ of the batch,
-    with today's threshold (Decision D, option 2);
-  - the `power_law` merge cutoff uses the exponent of the rescaled estimate.
+- The two rules that assume the estimate shrinks as $h^k$: the four-piece
+  split (Decision D, options 0 and 2) and the `power_law` merge cutoff (the
+  exponent of the rescaled estimate).
+- What to do where rounding of f, not the rule, makes $|K - G|$ (Decision E,
+  section 2.1).
 
 **Tech stack:** PyTorch, pytest, Sphinx.
 
@@ -114,398 +116,355 @@ per output component, and leaves the merge prediction unchanged.
 | `oscillatory`, `chirp`, float64, rtol 1e-10 | unchanged, all below tol | | −22 %, −10 % |
 | float32 hard integrands, atol 1e-5 | `spectrum` 5 → 2, `chirp` 4 → 1, `kink` 2 → 0 | | +25 % to +64 % |
 
+### 2.1 What the adversarial review measured (2026-11-28; its monkeypatch, `rtol` tolerances)
+
+| Case | Plain estimate | Rescaled (Eq. (1)) |
+|---|---|---|
+| sin(2e4 t), gk21, float32, `rtol=1e-5`, seed 0 | 10.5 M points, 23 passes, not converged, error/tol 1.7e3 | 214 M points, 41 passes, not converged, error/tol 2e2 |
+| chirp, gk21, float32, `rtol=1e-5` | 0.59 M points | 21.2 M points |
+| sin(3e3 t), gk21, float32, `rtol=1e-5` | 42 k points, `converged=True`, error/tol 58 | 819 k points, `converged=True`, error/tol 33 |
+| sin(2e4 t), gk21, float64, `rtol=1e-13` | `converged=False`, error/tol 97 | `converged=True`, error/tol 500 (false) |
+| 1000 + sin(t), float32, `atol=2e-4`, 3 seeds | converged | not converged in 3 of 3, error/tol 0.21 (false) |
+
+Both failures have one cause. Where rounding of f, not the rule, makes
+$|K-G|$, Eq. (1) treats it as a resolved or unresolved estimate by its size
+alone (reasoning):
+- **In float32 it inflates the noise.** The break-even $\rho = 1.25\times10^{-7}$
+  is about float32's machine epsilon (1.19e-7). Noise-level discrepancies are
+  therefore inflated, up to $R$, rather than shrunk. Subintervals are split
+  until $R$ falls below the tolerance, which costs points and gains no accuracy.
+- **In float64 it shrinks the noise.** A noise-level discrepancy
+  ($\rho \sim 10^{-13}$) is reduced about 1,000 times, below a tolerance its
+  true error exceeds: a false `converged=True`. This undercuts the floor plan.
+
+QUADPACK runs in double precision and keeps the floor on the error after
+rescaling; that bounds the second effect at $50\varepsilon\int|f|$, not at a
+tolerance above it. A guard that skips rescaling where $|K-G| \le 50\varepsilon|K|$
+halved the float32 blow-up (214 M → 123 M points) and did not remove the
+float64 false positive (review run), because the noise comes from f, above the
+floor. Decision E (section 4) decides what to do about it, from Task 0.
+
 ## 3. Design
 
 1. **Which methods.**
-   - The constants 200 and 3/2 were tuned for QUADPACK's Gauss-Kronrod rules.
-     QUADPACK applies the same lines in `dqk15` through `dqk61`;
-     `quadpack_netlib`'s `checked` field covers only `dqk21.f` lines 176–180,
-     so Task 1 checks `dqk15.f` and `dqk31.f`.
-   - Plan: rescale `gk7`, `gk15`, `gk21` and `gk31`. Not the Runge-Kutta
-     pairs (`dopri5` has negative weights, and nothing supports the
-     constants there), not `interpolatory3_variable`, and Clenshaw-Curtis
-     only if Task 0's measurement supports it (Decision B).
+   - The constants 200 and 3/2 were tuned for QUADPACK's Gauss-Kronrod rules
+     (`dqk15` to `dqk61`; Task 4 checks `dqk15.f` and `dqk31.f` for the bib).
+     QUADPACK has no 7-point rule, so gk7 is decided like Clenshaw-Curtis, by
+     Task 0's criterion (Decision B).
    - Held as data: `MethodClass.__init__(..., rescale_error: bool = False)`,
-     validated as a bool like `degree`. The Gauss-Kronrod builder
-     (`methods/gauss_kronrod.py`) passes True. No rule-specific subclass.
+     checked with the existing true-or-false check (`_check_bools` style), not
+     the integer check of `degree`. The four `UniformMethodClass(...)` calls of
+     `methods/gauss_kronrod.py` pass it (`_build_gauss_kronrod_tableau` builds
+     only a `_Tableau`). `docs/development/adding_a_method.md` gains a
+     `rescale_error` row.
 2. **Where.**
-   - `_RK_integral` (`quadrature/base.py:90`) gains
-     `deviation: bool = False`. In the same blocks of `_BLOCK_BYTES` in which
-     it forms `b * y`, it returns each row's $\sum_j |b_j|\,|y_j - K/h|$, so
-     no [N, C, D] temporary larger than a block is made. The integral's bits
-     do not change.
-   - `_calculate_integral` (`base.py:701`), when
-     `self.method.rescale_error`, applies Eq. (1) per output component,
-     detached. Apply it only where $R \ne 0$ and $|K-G| \ne 0$, as `dqk21.f`
-     does. Keep the sign of $K - G$ (`integral_error` is a signed sum).
-   - Non-finite values stay non-finite, so `_accept_reject_masks` treats them
-     as today.
-   - Eq. (1) is one module-level function, `_rescale_error(error, deviation)`,
-     because Task 3 uses it too.
-3. **Per output component, before the norm.**
-   - SciPy rescales after taking the norm: `err = norm((K-G)h)`,
-     `dabs = norm(R)`. PadaQuad would rescale each component and then reduce.
-   - This is one place for both `error_norm` families (the norm family and
-     `"failure_fraction"`), and it is identical to SciPy for D = 1. For
-     D > 1 it differs from SciPy (Decision C).
-4. **What is reported.** `mesh_quadrature_errors` and `integral_error` become
-   the rescaled estimate, the one that decides. The docs must say so.
-5. **Rounding floor.**
-   - Unchanged: PadaQuad keeps it on the tolerance (decision 4 of the floor
-     plan).
-   - Caution (reasoning): in float64 a noise-level discrepancy
-     ($\rho \sim 10^{-13}$) is shrunk about 1,000-fold by Eq. (1). For an
-     ill-conditioned integrand, whose rounding noise is well above $\varepsilon|K|$,
-     this can accept a subinterval at a tolerance below its noise.
-   - QUADPACK guards against this by raising the error to
-     $50\varepsilon \int|f|$ after rescaling; PadaQuad's floor plan does not.
-     Task 0 measures it (`chirp` at tight float64 tolerances). If it shows,
-     raise it with the user rather than adding a guard here.
+   - `_RK_integral(h, y, tableau_b, y0, *, deviation: bool = False)` always
+     returns three values, the third None without `deviation` (one return type
+     for mypy). With it, in the same blocks of `_BLOCK_BYTES` that form
+     `b * y`, it returns each row's $h\sum_j |b_j|\,|y_j - \sum_i b_i y_i|$: the
+     mean is the unscaled row sum, as SciPy's `y0 = s_k / 2`, never $K/h$ (NaN
+     for the zero-width rows `tests/test_rk_integral.py` covers; undefined for
+     $h$ of shape [N, T > 1]). The integral's bits do not change; N = 0 works.
+   - `_calculate_integral` applies Eq. (1) per output component when
+     `self.method.rescale_error`, detached, through one module-level function
+     `_rescale_error(error, deviation)`: unchanged where $R = 0$ or
+     $|K-G| = 0$ (`dqk21.f`), sign of $K-G$ kept, NaN and Inf propagate.
+   - **Constant f** (review run): $K - G$ is not 0 (gk21's $b_\text{err}$ sums
+     to 5.6e-17, and in float32 f = 1 gives $|E| = 8.3\times10^{-9}$, $R = 2.2\times10^{-8}$,
+     so the estimate saturates at $R$, 2.7× larger). Only exactly constant
+     values give $R = 0$.
+3. **Per output component, before the norm** (Decision C). For D = 1 it is
+   SciPy's estimate; for D > 1 SciPy rescales the norm.
+4. **What is reported.** `mesh_quadrature_errors` and `integral_error` are the
+   rescaled estimate. `integral_error` stays a signed sum (sign of $K - G$);
+   the docs say it is no longer a difference of two rules, and that QUADPACK
+   sums absolute values.
+5. **Noise** (Decision E). Task 0 measures, for each dtype: E1 Eq. (1) as
+   QUADPACK; E2 inflate-only, $\tilde e = \max(|K-G|, \text{Eq. (1)})$, which
+   removes the shrink side; and the plain estimate. The user chooses at the
+   gate, possibly per dtype.
 6. **The two rules that assume the estimate shrinks as $h^k$.**
-   - **The four-piece split** (`split_rule="accelerate"`, `base.py:2347`;
-     Decision D, option 2):
-     - It is decided from the *plain* ratio $|K-G|/\text{tol}$ of the batch,
-       with today's threshold $2^k$, $k$ = `error_exponent`.
-     - Accept-or-split still uses the rescaled ratio. A subinterval is split
-       in four when it fails the rescaled rule and its plain ratio is at
-       least $2^k$.
-     - **Why.** The rescaled estimate does not shrink at one rate. It falls by
-       about $2^{3k/2-1}$ per halving where the rules agree closely, but only
-       2–4× where it is capped at $R$. So no threshold on it fits both. The
-       plain estimate keeps today's $h^k$ behavior and today's measured
-       savings.
-     - **Why it is safe.** Where $\rho > 1.25\times10^{-7}$ the rescaled
-       estimate is at least the plain one (Eq. (1)). So a plain ratio of at
-       least $2^k$ predicts that both halves fail the rescaled rule too. The
-       exception, a well-resolved subinterval with a large plain ratio, needs
-       $R > 10^{13}\,\text{tol}$; Task 0 counts it.
-     - **What it needs.** The batch's plain $K - G$ alongside the rescaled
-       one: one more [N, D] field of `MethodOutput`, `plain_errors` (detached,
-       the same tensor when the method does not rescale), held only for the
-       batch, never recorded.
-     - **How.** The loop computes the plain ratio with `_compute_error_ratios`
-       on it, only when `split_rule="accelerate"` and the method rescales,
-       and passes it as `_adaptively_increase_mesh`'s `error_ratios`. That
-       argument decides only the four-piece split; the accept mask comes from
-       the rescaled ratio.
-     - The re-check's extra positions, Step 7 and `_get_optimal_mesh` halve,
-       as today.
-   - **The `power_law` merge cutoff** (`base.py:3211`) sums rescaled errors.
-     It uses a new derived property
-     `MethodClass.estimate_exponent -> float`: `1.5 * error_exponent - 1`
-     when `rescale_error`, else `error_exponent`. It is derived, not stored,
-     so `error_exponent` stays the one source of truth. Only this cutoff
-     uses it.
-7. **Merge prediction** (`_predict_merged_errors`, `base.py:3318`).
-   - Today it applies four linear weight vectors (`_merged_pair_weights`) to
-     the stored values, giving the merged $K$ and $K - G$. $R$ is not linear
-     in the values, so the interpolated values $\hat y$ at the merged nodes
-     must be formed.
-   - New design: `_merged_pair_weights` returns the interpolation matrices
-     [R, 2, C, C] (left and right neighbor to the merged nodes; the
-     barycentric basis it already builds, `shared`). The cache holds them:
-     256 × 2 × 21² × 8 B = 1.8 MB.
-   - $\hat y$ = M_L y_L + M_R y_R, per chunk of `_MERGE_CHUNK` elements.
-     Then the method's weights and `_rescale_error` give $\hat Q$, $\hat E$
-     and $\hat R$, as for an evaluated subinterval.
-   - The prediction stays $\max(|\hat E|, |\hat Q - Q_i - Q_{i+1}|)$, with
-     $\hat E$ now rescaled.
-   - It costs about $C/2 = 10\times$ more arithmetic in the prediction for
-     gk21 (open cost issue `predicted-merge-cost.md`); Task 3 measures it.
-   - Methods without `rescale_error` keep today's vectors bit for bit (no
-     interpolation matrices built).
+   - **Four-piece split** (Decision D, to be re-confirmed after Task 0).
+     - *Option 0*: today's code, the rescaled ratio against $2^k$. No new code.
+     - *Option 2*: the plain ratio against $2^k$. Store it as the norm family's
+       reduced plain error, [N] (accelerate raises with `"failure_fraction"`),
+       with the floor column of `reduced_errors`; the loop passes it as
+       `_adaptively_increase_mesh`'s `error_ratios`; the ratios recorded and
+       returned stay the rescaled ones.
+     - *Why option 2's "safe" argument was wrong* (review, reasoning). Whether
+       a split in four pays depends on the halves' $\rho$, not the parent's.
+       Smoothly, a halving divides $|K-G|$ by $2^k$ and $R$ by 4, so a half's
+       $\rho$ is about $2^{k-2}$ times smaller and the halves are almost always
+       in the shrinking regime. There a half fails only if its plain estimate is
+       above about $\text{tol}\,\sqrt{R_\text{half}/(200^3\,\text{tol})}$, so a
+       parent with a plain ratio in $[2^{k}, \text{about } 81 \cdot 2^k]$ can be
+       split in four for nothing whenever $R_\text{half} > 8\times10^6\,\text{tol}$.
+     - The review measured 768 runs (gk7–gk31): runs where accelerate evaluated
+       more points than halve were 8 today, 20 with option 0 and 10 with option
+       2; total points accelerate/halve 0.974 today, 1.006 and 0.9995. Neither
+       option keeps accelerate's saving. Task 0 measures both again.
+   - **`power_law` merge cutoff**: `MethodClass.estimate_exponent -> float`,
+     `1.5 * error_exponent - 1` when `rescale_error`, else `error_exponent`;
+     derived, not stored. It makes the cutoff more cautious, since the rescaled
+     estimate grows at most $2^{3k/2-1}$ per merge (review, reasoning).
+7. **Merge prediction** (Decision F at the gate). The merged subinterval's
+   rescaled estimate needs its $R$, which is not linear in the stored values.
+   - *F1, exact (same assumption as today's prediction).* Interpolate the
+     stored values onto the merged nodes, $\hat y = M_L y_L + M_R y_R$, and apply
+     the estimator. The matrices are applied per distinct width ratio to the
+     pairs that have it, with no per-pair gather (a gather is
+     $65{,}536 \times 2 \times 441 \times 8$ B = 462 MB per chunk for D = 1),
+     and chunks are sized by `_MERGE_CHUNK // (C * D)`. Methods without
+     rescaling keep today's four vectors (two code paths); deriving the vectors
+     from the matrices for every method is one path but changes the merge
+     decisions' last bits for the other methods.
+   - *F2, bounds (review's proposal, reasoning, to be checked before use).* Keep
+     today's vectors for $\hat Q$ and $\hat E$, and bound the merged $R$ by
+     $R_\text{lo} = h_L|m_L - m| + h_R|m_R - m|$ and $R_\text{hi} = R_L + R_R +
+     R_\text{lo}$ ($m_i = Q_i/h_i$, $m = (Q_L+Q_R)/H$). Since Eq. (1) is not
+     monotone in $R$, the prediction is its maximum over $[R_\text{lo}, R_\text{hi}]$:
+     $200|\hat E|$ if that lies inside, else the larger end value. $R_i$ comes
+     from one deviation pass over the stored values at the end of the call.
+     Exact for integrals by the triangle inequality, only approximately for the
+     quadrature sums.
+   - Either way a D = 1 merge-peak test is added, and the user guide's
+     end-of-call memory numbers (`ug-end-of-call-memory`, CLAUDE.md's "5.5 MiB
+     more for the merge prediction's blocks") are re-measured.
 
-## 4. Decisions for the user (at the gate after Task 0)
+## 4. Decisions
 
 Decided by the user on 2026-11-28, before Task 0:
-- A: on for the Gauss-Kronrod methods, with no switch.
-- B: Clenshaw-Curtis off unless Task 0 shows a gain as large as gk21's.
+- A: on for the Gauss-Kronrod methods, with no switch. **Re-opened by the
+  review**: A assumed the estimate helps in both dtypes; section 2.1 shows a
+  cost blow-up in float32 and a false `converged=True` in float64.
+- B: Clenshaw-Curtis off unless Task 0 shows a gain as large as gk21's. The
+  criterion, made precise: a method is rescaled only if, on Task 0's grid, (1)
+  its relative drop in over-tolerance runs is at least gk21's, (2) its median
+  increase in points is at most gk21's, and (3) it adds no false
+  `converged=True`. It applies to gk7 too.
 - C: per output component.
+- D: option 2, to be re-confirmed against option 0 with Task 0's numbers.
 
-- D: option 2. Four-piece splits are decided from the plain ratio with
-  today's threshold $2^k$ (design item 6).
-
-- **A. Default.**
-  - **Recommended:** on for the Gauss-Kronrod methods, with no switch, as in
-    QUADPACK and SciPy. It changes every Gauss-Kronrod result (snapshots, the
-    performance page) and is a minor-version change (2.2.0, CHANGELOG).
-  - **Alternative:** a constructor option. It doubles the test matrix and
-    goes against least new code.
-- **B. Clenshaw-Curtis.** Decide from Task 0's numbers.
-  - **Recommended:** off, unless its gain is as large as gk21's, since the
-    constants were not tuned for it.
-- **C. D > 1.**
-  - **Recommended:** per component, as in design item 3.
-  - **Alternative:** SciPy's norm-then-rescale, for the norm family only.
-- **D. `split_rule="accelerate"`** (decided: option 2).
-  - Option 1, not taken: threshold $2^{3k/2-1}$ on the rescaled ratio. It is
-    safe, but four-piece splits almost stop, and most of accelerate's measured
-    savings go.
-  - Option 2, taken: the plain ratio with threshold $2^k$. It needs the
-    batch's plain estimate only while the batch is judged, not recorded.
+Open at the gate after Task 0:
+- **E. Noise.** E1 QUADPACK's Eq. (1); E2 inflate-only; either for float64
+  only, with the plain estimate in float32; or stop the rescaling plan. Decided
+  per dtype from Task 0's false-converged counts and point costs.
+- **F. Merge prediction.** F1 exact interpolation, or F2 bounds (section 3,
+  item 7).
 
 ## Global constraints
 
 - No extra evaluation of `f`, in any mode (user rule).
 - No extra read of the device in the loop. The deviation sum is formed in
-  `_RK_integral`'s blocks: peak memory of the quadrature calculation unchanged
-  (`tests/test_rk_integral.py` block test, extended).
+  `_RK_integral`'s blocks: the peak of the quadrature calculation is unchanged.
 - The integral and `mesh_quadratures` are bit for bit unchanged for a given
-  mesh. Only the estimates and the decisions built on them change.
-- Every cited number (Gonnet Table 3, `dqk*.f` lines, SciPy lines) must be in
-  a `docs/references.bib` `checked` field.
+  mesh; only the estimates and the decisions built on them change.
+- The floor plan's rules hold: `converged` judges without the floor, and Task 0
+  counts every false `converged=True` it creates.
+- Every cited number must be in a `docs/references.bib` `checked` field.
 - mypy, numpydoc, vocabulary test, Sphinx `-W` clean.
 
 ## Review focus
 
-1. **A subinterval where $f$ is constant** ($R = 0$) or $K = G$ exactly.
-   Expected: estimate unchanged (0 stays 0), no division by zero. Task 1
-   test.
-2. **A NaN value on one node.** Expected: the estimate is NaN and the
-   subinterval is accepted as non-finite, as today. Task 1 test.
-3. **float32, `take_gradient=True`, a learnable integrand.** Expected: the
-   gradient bit for bit unchanged, since the estimate is detached. Task 1
-   test (the gradient equals today's).
-4. **Warm starts.**
-   - A merged pair predicted to pass must pass when evaluated.
-   - Expected: repeated calls from `state=` reach a fixed point with no
-     subinterval of the state's mesh split
-     (`test_prune_and_optimal.py` fixed-point test, plus a new test on the
-     corner integrand).
-5. **An ill-conditioned integrand at a tight float64 tolerance** (design
-   item 5). Measured in Task 0; a test only if a fix is decided.
-6. **`split_rule="accelerate"` with `take_gradient=True`, and with the
-   re-check.** Expected: the plain ratio is computed for each batch the
-   loop judges, and the re-check's extra positions halve. Task 2 spy test,
-   parametrized over `take_gradient`.
+1. **Exactly constant values** ($R = 0$) and $K = G$ exactly: estimate
+   unchanged, no division by zero. A float32 constant gives a nonzero
+   $|K-G|$ that saturates at $R$; that is expected, not a bug.
+2. **A NaN value on one node**: the estimate is NaN and the subinterval is
+   accepted as non-finite, as today.
+3. **float32, `take_gradient=True`, a learnable integrand**: the gradient is
+   unchanged when the mesh is unchanged (assert equal `h` first).
+4. **Warm starts**: calls 3 to 5 from `state=` have `n_start_steps_split == 0`
+   and the same `state.mesh` (after Task 3).
+5. **Ill-conditioned integrands and float32 tight tolerances** (section 2.1):
+   Task 0 counts; a test pins the decided behavior.
+6. **Merge memory with D = 1** (item 7): a peak test.
 
 ---
 
 ### Task 0: Measurement (gate; no library code changes)
 
-**Files:** a script in the scratchpad, plus a report appended to this file
-(section 5, created in this task).
+**Files:** `$SCRATCH/padaquad_rescale/` (scripts, results; compute node), and
+the tables written into section 5 of this file.
 
-- [ ] **Step 1:** Write the harness from the monkeypatch of the floor plan's
-  section 6 (`variants.py`, `rescale` variant; the session scratchpad may be
-  gone, so rebuild it from design item 2).
-  - Count runs over tolerance, worst error / tolerance, subintervals
-    evaluated, wall time and passes.
-  - Grid:
-    - methods: `gk7`, `gk15`, `gk21`, `gk31`, `cc17`, `cc33`;
-    - integrands: `integrand_dict`, `hard_integrand_dict`, the corner family
-      of the floor plan, and the cases of `accuracy-accidental-acceptance.md`;
-    - tolerances: `atol` 1e-6, 1e-8, 1e-10 and `rtol` 1e-10;
-    - float64 and float32, seeds 0–9;
-    - `split_rule` "halve" and "accelerate". With "accelerate", the
-      four-piece split is decided from the plain ratio (option 2). The
-      monkeypatch keeps the plain estimate for this.
-    - CPU on a compute node (project memory: timings only there).
-  - For "accelerate", also count:
-    - the runs where it evaluates more points than "halve" under the same
-      rescaled estimate;
-    - the same count today, without rescaling (2.0 measured 11 of 5,024 runs,
-      none with gk21, gk31 or cc33);
-    - passes, and four-piece splits per run.
-  - If option 2 makes accelerate cost more points than halving in more runs
-    than today, stop and report it to the user.
-- [ ] **Step 2:** Add the ill-conditioned check of design item 5:
-  `sin(2e4 t^2)` and `chirp` at float64 `rtol` 1e-12 and 1e-13, before and
-  after. Count runs that report `converged=True` with an error above the
-  tolerance.
-- [ ] **Step 3:** Write the tables into section 5 of this file and stop.
-  The user decides A–D.
+- [ ] **Step 1: Harness.** A monkeypatch of `_calculate_integral` (variants
+  `plain`, `E1`, `E2`, per output component, sign kept) and of
+  `_adaptively_increase_mesh` (option 0: the ratios as given; option 2: the
+  ratios times `R(|plain|) / R(|rescaled|)` per row, which is the plain ratio
+  for the norm family at any D). Count points (a counting f), passes (calls of
+  `_adaptively_increase_mesh`), `converged`, and error / tolerance against the
+  exact integral (tolerance `max(atol, rtol R(|I|))`, "2" norm). A point budget
+  of 5e7 per run (the counting f raises; the run is recorded as over budget).
+  `max_adaptive_splits=30`, `build_state_mesh=False` (single-call metrics do
+  not depend on `_get_optimal_mesh`, which only builds `state.mesh`).
+- [ ] **Step 2: Grid.**
+  - Methods gk7, gk15, gk21, gk31 (halve: plain, E1, E2; accelerate: plain, E1
+    with options 0 and 2, E2 with options 0 and 2) and cc17, cc33 (halve:
+    plain, E1, E2).
+  - Integrands with exact integrals: `integrand_dict`; `oscillatory`, `chirp`,
+    `sharp_peak`, `spectrum`, `kink`; the corner $|100\pi\cos(\pi t+\varphi)|$
+    for three $\varphi$; sin(2e4 t); sin(3e3 t); the jump at 0.3183…; a
+    Gaussian peak of width 1e-3; 1000 + sin(t). `many_outputs` (D = 1000) in a
+    separate, smaller run.
+  - float64: `atol` 1e-6, 1e-8, 1e-10; `rtol` 1e-10 and 1e-13 (`atol=0`).
+    float32: `atol` 1e-3, 1e-4, 1e-5; `rtol` 1e-5 and 1e-6.
+  - Seeds 0–4. CPU, one compute node, split into parallel processes.
+- [ ] **Step 3: Tables** (section 5), per method and dtype and variant: runs
+  over tolerance; false `converged=True` (converged, error > tol); runs not
+  converged although error ≤ tol; median and total points relative to plain;
+  runs over budget; for accelerate, runs worse than halve and total and median
+  points relative to halve, for options 0 and 2. Apply Decision B's criterion.
+  Then stop: the user decides A (re-opened), D, E and F.
 
 ### Task 1: The rescaled estimate
 
-**Files:**
-- Modify: `padaquad/methods/_base.py` (`MethodClass.__init__`, docstring,
-  validation; `estimate_exponent`).
-- Modify: `padaquad/methods/gauss_kronrod.py` (builder passes
-  `rescale_error=True`).
-- Modify: `padaquad/quadrature/base.py`: `_RK_integral`, new
-  `_rescale_error`, `_calculate_integral`.
-- Tests: `tests/test_rk_integral.py`, `tests/test_base_and_methods.py`,
-  `tests/test_methods_registry.py`, `tests/test_error_computation.py`,
-  `tests/test_scipy_agreement.py`.
+**Files:** `padaquad/methods/_base.py`, `padaquad/methods/gauss_kronrod.py`,
+`padaquad/quadrature/base.py` (`_RK_integral`, `_rescale_error`,
+`_calculate_integral`); tests in `tests/test_rk_integral.py`,
+`tests/test_base_and_methods.py`, `tests/test_methods_registry.py`,
+`tests/test_error_computation.py`, `tests/test_scipy_agreement.py`.
 
-**Interfaces:**
-- Produces:
-  - `MethodClass.rescale_error: bool`;
-  - `MethodClass.estimate_exponent: float`;
-  - `_RK_integral(h, y, tableau_b, y0, *, deviation: bool = False)`,
-    returning `(integral, rows)` or, with `deviation=True`,
-    `(integral, rows, deviation_rows)`;
-  - `_rescale_error(error: Tensor, deviation: Tensor) -> Tensor`, which
-    applies Eq. (1) elementwise and keeps the sign.
-
-- [ ] **Step 1: Failing tests**
-  - `test_rescale_error_formula`: the QUADPACK formula for ρ = 1e-9, 1e-5
-    and 1e-2; 0 → 0; R = 0 → unchanged; a negative error keeps its sign;
-    NaN → NaN.
+- [ ] **Step 1: Failing tests.**
+  - `test_rescale_error_formula`: the formula at $\rho$ = 1e-9, 1e-5, 1e-2;
+    0 → 0; $R = 0$ → unchanged; a negative error keeps its sign; NaN → NaN.
   - `test_rk_integral_deviation_rows`: equals
-    `h * (b.abs() * (y - mean).abs()).sum(1)` within 1 ulp, and the integral
-    is bit for bit the same with and without `deviation`, for N = 0, 1 and
-    blocks.
-  - `test_gk21_error_matches_scipy`: for 20 random float64 subintervals of
-    `exp` and of `|cos(3t)|`, PadaQuad's one-subinterval
-    `mesh_quadrature_errors` equals the `err` of
-    `scipy.integrate._quad_vec._quadrature_gk21` to rtol 1e-12, where that
-    `err` is above its `round_err`.
-  - `test_rescale_flags`: every `gk*` method has `rescale_error` True and
-    every other method False; `estimate_exponent` is `1.5 k - 1` and `k`.
-  - `test_gradient_unchanged_by_rescaling`: `take_gradient=True` with a
-    learnable `exp(theta t)` on a fixed mesh gives the same `theta.grad` bit
-    for bit with `rescale_error` forced False and True (monkeypatch the
-    method copy).
-- [ ] **Step 2:** Run them; expect FAIL.
-- [ ] **Step 3:** Implement, following design items 1, 2 and 4.
-- [ ] **Step 4:** Run the new tests; expect PASS. Run the whole suite.
-  - Expected new failures: snapshots, convergence-rate slopes, warning
-    numbers, adaptivity counts.
-  - List them for the user. Regenerate snapshots only after the user agrees
-    (`TPD_REGENERATE_SNAPSHOTS=1`).
+    `h * (b.abs() * (y - (b*y).sum(1, keepdim=True)).abs()).sum(1)` within 1
+    ulp; the integral bit for bit with and without `deviation`; N = 0, 1,
+    zero-width rows (no NaN), and blocks.
+  - `test_gk21_error_matches_scipy`: per regime (shrunk $\rho \in [10^{-9},
+    10^{-7}]$, inflated $[10^{-6}, 10^{-3}]$, saturated), cases built from the
+    Runge function and |cos| near its corner, with each regime's count asserted
+    as a precondition. Compare $R$ with SciPy's `dabs`, and the estimate with
+    its `err` where that is above `round_err`, to `rtol = 1e-12 +
+    10 eps |K| / |K-G|`. `scipy.integrate._quad_vec._quadrature_gk21` is
+    private: `pytest.importorskip`-style guard.
+  - `test_rescale_flags`: `rescale_error` and `estimate_exponent` per method,
+    as decided by B.
+  - `test_gradient_unchanged_by_rescaling`: same `h` first, then the same
+    `theta.grad` bit for bit with `rescale_error` forced False and True
+    (`monkeypatch.setattr` on the solver's own method object, never the
+    registry or `_CONVERTED`).
+  - The test pinning Decision E's behavior (section 2.1 cases).
+- [ ] **Step 2:** Run; expect FAIL.
+- [ ] **Step 3:** Implement design items 1–5.
+- [ ] **Step 4:** Run the new tests; then the whole suite on a compute node.
+  Expected to change (review): the snapshots; the accelerate docstring
+  numbers in `test_split_statistics.py`; `test_float32_rtol_against_unit_roundoff`;
+  the floor-limited float32 `exp` tests; the corner seeds test; the doctest at
+  `results.py:199`; possibly `test_path_integral.py`;
+  `examples/verification/integral_accuracy.py`. `test_convergence_rate.py`
+  skips the Gauss-Kronrod methods and will not change. List the failures for
+  the user; regenerate snapshots only after the user agrees.
 - [ ] **Step 5: Commit.**
 
-### Task 2: The four-piece split from the plain ratio; the `power_law` exponent
+### Task 2: The four-piece split (D) and the `power_law` exponent
 
-**Files:**
-- `padaquad/results.py` (`MethodOutput.plain_errors`);
-- `padaquad/quadrature/base.py`:
-  - `_calculate_integral` (fills `plain_errors`);
-  - the loop's Step 4–5 (the plain ratio when `split_rule="accelerate"`);
-  - `:3211` (`power_law` uses `estimate_exponent`);
-  - the docstrings at `base.py:328, 360, 901, 2236, 3175`;
-- `tests/test_split_statistics.py`, `tests/test_prune_and_optimal.py`,
-  `tests/test_adaptive_steps.py`.
+**Files:** `padaquad/results.py` (`MethodOutput` docstring: the error is no
+longer $h\sum b_\text{err} y$; with option 2 the new field), `padaquad/quadrature/base.py`
+(`_calculate_integral`; `_evaluate_f_on_split_nodes`, which rebuilds
+`MethodOutput` from `quadrature_parts` and `error_parts` and needs a third
+list; `_adaptively_increase_mesh`, which filters `MethodOutput` fields by
+`keep_idx` and must drop or filter the new field; the loop's Step 4–5;
+`_merge_inputs`), tests in `tests/test_split_statistics.py`,
+`tests/test_adaptive_steps.py`, `tests/test_prune_and_optimal.py`.
 
-**Interfaces:**
-- Consumes: Task 1's `_rescale_error`, `rescale_error` and
-  `estimate_exponent`.
-- Produces: `MethodOutput.plain_errors: Tensor` [N, D], equal to
-  `mesh_quadrature_errors` when the method does not rescale.
-
-- [ ] **Step 1: Failing tests**
-  - `test_four_piece_split_uses_the_plain_ratio`: gk21, accelerate, one
-    batch, with a spy on `_adaptively_increase_mesh`. The `error_ratios` it
-    receives equal the plain `|K-G| / tol` of the batch (recomputed from
-    `plain_errors`), not the rescaled ratios, while its `keep_mask` comes
-    from the rescaled ratios.
-  - `test_accelerate_points_with_rescaling`: sin(2e4 t), gk21, `atol=1e-11`,
-    seeds 0–4. `split_rule="accelerate"` evaluates fewer points and needs
-    fewer passes than `"halve"`, as today's
-    `test_split_statistics.py` test asserts without rescaling.
-  - `test_power_law_cut_uses_estimate_exponent`: `_merge_inputs` with
-    `merge_rule="power_law"` returns `remove_cut / 2**(1.5*21 - 1 - 1)` for
-    gk21 and `remove_cut / 2**(k - 1)` for dopri5.
+- [ ] **Step 1: Failing tests.**
+  - With option 2: `test_four_piece_split_uses_the_plain_ratio`, a spy on
+    `_adaptively_increase_mesh` (parametrized over `take_gradient`,
+    `trade_speed_for_memory` and `evaluation_buffer=0`): its `error_ratios` are
+    the plain reduced ratios of the batch, its `keep_mask` from the rescaled
+    ones, and `IntegrationResult.error_ratios` the rescaled ones.
+  - `test_power_law_cut_uses_estimate_exponent`: the cutoff for gk21 and
+    dopri5.
 - [ ] **Step 2:** Run; expect FAIL.
-- [ ] **Step 3:** Implement design item 6.
-  - The four-piece threshold stays `2**self.method.error_exponent`.
-  - `power_law` uses `estimate_exponent`.
-  - Write the derivation of section 1 into `estimate_exponent`'s docstring,
-    marked as PadaQuad's own.
-- [ ] **Step 4:** Run `tests/test_split_statistics.py`,
-  `tests/test_max_adaptive_splits.py` and `tests/test_adaptive_steps.py`.
-  - Expected: the existing accelerate tests pass.
-  - Report any failure to the user before changing a test.
+- [ ] **Step 3:** Implement design item 6 as decided.
+- [ ] **Step 4:** Run `test_split_statistics.py`, `test_max_adaptive_splits.py`,
+  `test_adaptive_steps.py`, `test_trade_speed_for_memory.py`; report failures
+  before changing tests.
 - [ ] **Step 5: Commit.**
 
-### Task 3: Merge prediction with the same estimator
+### Task 3: Merge prediction with the same estimator (Decision F)
 
-**Files:** `padaquad/quadrature/base.py`: `_merged_pair_weights`,
-`_cached_merged_pair_weights`, `_predict_merged_errors`;
-`tests/test_prune_and_optimal.py`.
+**Files:** `padaquad/quadrature/base.py` (`_merged_pair_weights`,
+`_cached_merged_pair_weights`, `_predict_merged_errors`, `_merge_inputs`);
+`tests/test_prune_and_optimal.py`, `tests/test_record_and_sort.py`.
 
-**Interfaces:**
-- Consumes: `_rescale_error`, and `_RK_integral(..., deviation=True)` or the
-  method's weights directly.
-- Produces: `_merged_pair_weights(rho)`, returning `[R, 2, C, C]`
-  interpolation matrices when `self.method.rescale_error`, else today's
-  `[R, 2, 2, C]`.
-
-- [ ] **Step 1: Failing tests**
-  - `test_predicted_merge_uses_the_rescaled_estimate`: for gk21 pairs of
-    `|cos(3t + 0.7)|` with equal widths, `_predict_merged_errors` equals
-    `max(|E_rescaled|, |Q_hat - Q_l - Q_r|)` computed by hand. Evaluate $f$
-    at the merged nodes only to build the expected $\hat y$ when $f$ is a
-    polynomial of degree ≤ 20, where interpolation is exact. Tolerance 1e-12.
-  - `test_warm_start_fixed_point_with_rescaling`: the corner integrand,
-    gk21, float64, `atol=1e-8`. Five calls from `state=` evaluate no
-    subinterval twice after the second call, and the state's mesh does not
-    change after the third.
+- [ ] **Step 1: Failing tests.**
+  - `test_predicted_merge_uses_the_rescaled_estimate`: a polynomial of degree
+    at most 20 (interpolation exact), equal widths; the prediction equals
+    `max(|E_rescaled|, |Q_hat - Q_l - Q_r|)` computed from f at the merged
+    nodes, to 1e-12 (F1), or lies between the bounds' end values (F2).
+  - `test_warm_start_fixed_point_with_rescaling`: corner integrand, gk21,
+    float64, `atol=1e-8`; calls 3 to 5 from `state=` have
+    `n_start_steps_split == 0` and the same `state.mesh`.
+  - `test_merge_prediction_peak_d1`: D = 1, many pairs; the record device's
+    peak within the documented bound.
 - [ ] **Step 2:** Run; expect FAIL.
-- [ ] **Step 3:** Implement design item 7. Methods without `rescale_error`
-  keep today's path, bit for bit (`test_prune_and_optimal.py` existing tests
-  unchanged).
-- [ ] **Step 4:** Run `tests/test_prune_and_optimal.py` and the snapshot
-  test.
-  - Time `_get_optimal_mesh` on `spectrum` and `chirp`, before and after,
-    on a compute node.
-  - Add the numbers to `predicted-merge-cost.md`.
+- [ ] **Step 3:** Implement as decided.
+- [ ] **Step 4:** `test_prune_and_optimal.py`, `test_record_and_sort.py`, the
+  snapshot test; time `_get_optimal_mesh` on `spectrum` and `chirp` on a
+  compute node and add the numbers to `predicted-merge-cost.md`.
 - [ ] **Step 5: Commit.**
 
 ### Task 4: Documentation
 
-- [ ] **Step 1:** `docs/user_guide/error_control.md`.
-  - Write the estimate as Eq. (1), with $R$ defined, the break-even
-    $\rho = 1.25\times10^{-7}$, and the exponent derivation (marked as
-    PadaQuad's).
-  - Cite Gonnet Eq. (26) and Table 3, and replace "QUADPACK also rescales
-    its error estimate, which PadaQuad does not".
-  - The sentence "the error estimate ... is usually much larger than the
-    error" now holds more strongly; re-check it against
-    `examples/verification/integral_accuracy.py`.
-- [ ] **Step 2:** `docs/user_guide/methods.md` and the methods table
-  (`docs/_ext/methods_table.py`, generated): a column or note "rescaled
-  estimate (QUADPACK)", from `MethodClass.rescale_error`.
-- [ ] **Step 3:** Update `docs/references.bib`:
-  - `gonnet2012` `checked`: Eq. (26), Sec. 2.4, Table 3 and Sec. 5.1–5.3,
-    arXiv v2 HTML;
-  - `quadpack_netlib`: `dqk15.f` and `dqk31.f` rescaling lines;
-  - `scipy_quadvec`: v1.18.1 lines.
-- [ ] **Step 4:** `accuracy-accidental-acceptance.md`: mark option 6 as
-  implemented, with Task 0's numbers. Update `CLAUDE.md` in three places:
-  - Method portfolio: `rescale_error`, `estimate_exponent`;
-  - Error computation modes;
-  - the test table rows touched.
-- [ ] **Step 5:** `CHANGELOG.md` and `docs/release_notes.md`: the behavior
-  change, and that results of the Gauss-Kronrod methods differ from 2.1.0.
-  Version 2.2.0 in `pyproject.toml` (with the user's approval).
-- [ ] **Step 6:** Run Sphinx `-W`, the linkcheck, numpydoc, mypy and
-  `tests/test_docs_*.py`. Commit.
+- [ ] **Step 1:** `docs/user_guide/error_control.md`: Eq. (1), $R$, the
+  break-even $\rho = 200^{-3} = 1.25\times10^{-7}$ (derivation; Gonnet's text
+  says 1.25e-6 while calling it float32's machine precision, 1.19e-7, so the
+  1e-6 is most likely a typo — say so, labeled as ours), the exponent
+  derivation, Gonnet Eq. (26) and Table 3, Decision E's behavior. Replace
+  "QUADPACK also rescales its error estimate, which PadaQuad does not".
+- [ ] **Step 2:** Every other place that calls the estimate a plain difference
+  or says PadaQuad does not rescale: `methods/gauss_kronrod.py` module
+  docstring; `_round_floor`, `_calculate_integral`, `_warn_not_converged`
+  docstrings; `MethodOutput` and `IntegrationResult` field docs;
+  `docs/user_guide/methods.md:102`; `ug-four-pieces`;
+  `docs/development/adding_a_method.md` (the `rescale_error` row); the methods
+  table (`docs/_ext/methods_table.py`).
+- [ ] **Step 3:** `docs/references.bib`: `gonnet2012` (Eq. (26), Sec. 2.4,
+  Table 3, Secs. 5.1–5.3, arXiv v2 HTML, the break-even note);
+  `quadpack_netlib` (`dqk15.f`, `dqk31.f` rescaling lines); `scipy_quadvec`
+  (lines 537–546 of 1.17.1, read).
+- [ ] **Step 4:** `accuracy-accidental-acceptance.md` option 6 status and
+  Task 0's numbers; `CLAUDE.md` (Method portfolio, Error computation modes,
+  memory numbers, the test table rows touched).
+- [ ] **Step 5:** `CHANGELOG.md` under Unreleased (the version number is
+  changed in a release PR, as for 2.1.0).
+- [ ] **Step 6:** Sphinx `-W`, numpydoc, mypy, `tests/test_docs_*.py`. Commit.
 
 ### Task 5: Verification
 
-- [ ] **Step 1:** Run the full suite on a compute node, CPU and GPU
-  (`salloc`, project memory).
-- [ ] **Step 2:** Run `examples/verification/integral_accuracy.py` and the
-  gallery scripts (`tests/test_examples_run.py`).
-- [ ] **Step 3:** Re-run the popcornn reproducer and its 10-mesh sweep.
-  Expected: mesh 3's loss error at or below 3.1e-7 relative.
-- [ ] **Step 4:** Ask the user whether to re-run the performance benchmark
-  (`examples/speed_test/run_benchmark.sh`, an 80 GB A100 node). The page's
-  numbers are from 2.1.0 and will no longer match. "What the results show"
-  is rewritten by hand.
+- [ ] **Step 1:** Full suite on a compute node, CPU and GPU; the known
+  failures of `main` (matplotlib missing in the CI venv;
+  `examples/verification/merge_prediction.py` on GPU) aside.
+- [ ] **Step 2:** `examples/verification/*` and the gallery scripts.
+- [ ] **Step 3:** The popcornn reproducer and its 10-mesh sweep.
+- [ ] **Step 4:** Ask the user whether to re-run the performance benchmark.
+- [ ] **Step 5:** An adversarial review of the branch.
 
 ## 5. Measurements (Task 0 writes here)
 
 ## 6. Confidence
 
-- **Sure:**
-  - the formula and its QUADPACK/SciPy sources (dqk21.f checked earlier for
-    the bib; SciPy 1.17.1 read locally);
-  - Gonnet's Table 3 rows quoted above (arXiv v2 HTML, read through a fetch
-    agent with verbatim quotes);
-  - the measured numbers of section 2 for the cases listed.
-- **Unsure:**
-  - the cost and gain on cases not yet measured (Task 0);
-  - how often option 2's four-piece split costs more points than halving
-    (Task 0 counts it);
-  - the merge prediction's extra time;
-  - whether the published ACM version's Table 3 equals arXiv v2.
-- **My reasoning, not from a source:**
-  - the scaling exponent $3k/2 - 1$;
-  - that the merge prediction must use the same estimator to avoid
-    merge-then-split cycles;
-  - the per-component choice;
-  - the risk of design item 5.
+- **Sure:** the formula and its normalization against SciPy (review run: $R$
+  equals SciPy's `dabs`; the 200 and 3/2 apply to the same quantity); Gonnet's
+  Table 3 rows quoted; section 2's and 2.1's measured numbers.
+- **Unsure:** the net value of rescaling once noise is handled (Task 0);
+  whether option 0 or 2 is better; F2's accuracy.
+- **Reasoning, not from a source:** the exponents $3k/2-1$ and $3k/2-3/2$; the
+  halves' $\rho$ argument; the noise mechanism of section 2.1; F2's bounds.
+
+## 7. Changes from the adversarial review (2026-11-28)
+
+| Critique | Change |
+|---|---|
+| 1. float32 cost blow-up and float64 false `converged=True` (blocking) | Section 2.1; design item 5; Decision E; Task 0 cases; A re-opened |
+| 2. Option 2's safety argument wrong; mixed counts | Item 6 rewritten; option 0 measured beside option 2; D to be re-confirmed |
+| 3. Merge prediction memory (462 MB per chunk for D = 1); a cheaper design | Item 7: per-ratio application, chunks by C·D, F1 or F2 at the gate, D = 1 peak test |
+| 4. `MethodOutput` sites missed | Task 2 files: `_evaluate_f_on_split_nodes`, `keep_idx` filtering, recorded ratios, docstring; reduced [N] plain field |
+| 5. SciPy test half vacuous, tolerance marginal | Per-regime cases with counts, R vs `dabs`, tolerance with the cancellation term, import guard |
+| 6. Task 0 too large, wrong float32 tolerances, D > 1 patch | Task 0 rewritten: tolerances, cap, budget, `build_state_mesh=False`, 5 seeds, `many_outputs` apart, B's criterion |
+| 7. Constant f; the mean; return type | Item 2: unscaled row-sum mean, three return values, constant-f expectation |
+| 8. Gonnet's 1.25e-6 | Task 4, Step 1: our derivation, typo noted |
+| 9. Tests that would pass anyway | Spy test carries option 2; equal `h` precondition; method copy monkeypatch; polynomial merge test; fixed-point assertions |
+| 10. Expected failures wrong | Task 1, Step 4 list replaced |
+| 11. Stale references and unlisted docs | Header; function names instead of line numbers; Task 4, Step 2 list; builder; bool check; `integral_error` |

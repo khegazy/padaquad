@@ -75,9 +75,11 @@ error ratio
   `split_rule="accelerate"`) and the pieces are evaluated again.
 
 rounding floor
-  The size of the error that float64 or float32 rounding alone makes on a
-  subinterval. PadaQuad never asks for a tolerance below it, so it stops
-  splitting once the error is at rounding level.
+  $50\,\varepsilon$ times the absolute value of a subinterval's contribution
+  ($\varepsilon$ the machine epsilon of float64 or float32). A subinterval
+  whose error estimate is below it is not split again, so refinement stops at
+  rounding level. It is a fixed rule, not a measurement of rounding, and a
+  subinterval accepted only because of it makes `converged` `False`.
 
 warm start
   Starting an integration from the mesh an earlier integration ended with,

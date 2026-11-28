@@ -328,8 +328,10 @@ the same text. In short:
    four equal pieces, with `split_rule="accelerate"`).
 
 4. **Refinement.** Batches of evaluation and splitting alternate until every
-   subinterval is accepted, or until `max_adaptive_splits` stops the
-   splitting (then `converged` is usually `False`). With
+   subinterval is accepted, or until `max_adaptive_splits` or the rounding
+   floor stops the splitting (then `converged` is usually `False`; the
+   rounding floor, about 6e-6 of a subinterval's contribution in float32,
+   stops it when the tolerance is below what the dtype can resolve). With
    `enforce_convergence` (the default when `take_gradient=False`), accepted
    subintervals are judged again in every batch from their stored error
    estimates, and split if the changed integral makes them fail; a fixed

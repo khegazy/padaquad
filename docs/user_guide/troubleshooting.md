@@ -3,10 +3,13 @@
 (ug-convergence)=
 ## `converged` is False
 
-`result.converged` is `True` when every accepted subinterval meets its
-tolerance judged against the final integral (in cumulative mode, against the
-final running integral through it). When it is `False`, a warning with the size
-of the error is logged. Common causes:
+`result.converged` is `True` when every accepted subinterval meets the
+requested tolerance judged against the final integral (in cumulative mode,
+against the final running integral through it), and the tolerance is one the
+dtype can resolve. It is judged from error estimates, not true errors, so an
+exact result can still be reported as not converged, and a converged one can
+miss a feature its nodes never saw ({doc}`error_control`). When it is `False`,
+a warning with the size of the error is logged. Common causes:
 
 - **`max_adaptive_splits` stopped the refinement.** It caps how many times a
   subinterval may be halved since the starting mesh; at the cap a failing
@@ -38,6 +41,24 @@ of the error is logged. Common causes:
   there, the integral may not exist. The warning offers a higher
   `max_adaptive_splits` and a call from the state only for the failing
   subintervals they can refine.
+- **The tolerance is below the rounding level of the dtype.** Refinement
+  stops when a subinterval's error estimate is below the rounding floor,
+  $50\,\varepsilon$ times its contribution ({ref}`ug-error-control`), so a
+  subinterval can be accepted while its estimate is still above the
+  requested tolerance; in float32 the floor is about $6\times10^{-6}$ of the
+  contribution. The warning names these subintervals and the smallest `atol`
+  (and `rtol`, when one can help) they meet. Calling again with `state=`
+  gives the same result: loosen the tolerance, or integrate in float64. With
+  `atol=0` and an integral (or, in cumulative mode, a running integral) near
+  zero, `rtol` times it is far below any rounding level, and only `atol`
+  helps.
+- **The tolerance is below the resolution of the integral.** No number in
+  the dtype is closer to the integral $I$ than its rounding, $u\,|I|$ with
+  $u = \varepsilon / 2$ ($6.0\times10^{-8}$ in float32), so a tolerance below
+  it cannot be met, however well each subinterval meets it. The warning
+  gives $u\,|I|$. Loosen `atol` to at least that, `rtol` to at least $u$, or
+  integrate in float64. This is judged on the integral of f, without `y0`; a
+  large `y0` can make the returned sum coarser still.
 
 `result.error_ratios` holds each subinterval's ratio when it was accepted, so
 every entry can be below 1 while `converged` is `False`. With

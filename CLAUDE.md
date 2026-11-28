@@ -188,7 +188,7 @@ solver) and **unit** (one function at a time with hand-crafted inputs):
 | `test_solver_isolation.py` | Solvers of different dtypes keep their own tables; the registry is never changed; `MethodClass.to` returns one shared copy per (method, device, dtype), sharing no memory with its source, dropped with its source (deep copies and pickles of a solver, CUDA); `_Tableau` frozen; no integration writes into a method's tensors (version counters); a replaced registry entry reaches new solvers only; `_integration_on_device` restores the solver's method object, and leaves the solver's device and method when the conversion raises (CUDA) |
 | `test_tracked_variables.py` | The `tracked_variables` feature |
 | `test_docs_performance_table.py` | The Performance page's rendering of `docs/performance/results_*.json`: no file, one, two (name order, hardware headings), unreadable files named in the error; per integrand a library table and a PadaQuad table with one speedup column per library († not converged, — raised; a range from fewer timed runs says how many); the memory options tables from `docs/performance/memory_options.json` (every setting of every integrand, the field's `EXAMPLE_SETTINGS` in order of `max_batch`, defaults first, missing and unreadable files) |
-| `test_split_statistics.py` | `n_start_steps` / `n_start_steps_split` / `max_split_depth` on integrands with known answers; `converged` against a hand-computed tolerance check (absolute and cumulative, with `y0`), in `failure_fraction` mode (including a NaN component), against the final integral, and its warning (numbers, output component, remedies; subintervals too narrow to halve named by place, without `state=`: a jump with zero tolerances in float64 and float32, 1/(t - 0.5)^2 near 0.5 with `atol=1e-6`, and both kinds with a cap in one call); `max_adaptive_splits` type check; `split_rule="accelerate"`: validation, exact integrals (Lorentzian, jump, sin(2e4 t); gk21, gk15, gk7, cc17; both `take_gradient`), fewer points and passes on sin(2e4 t), unchanged on a kink, independent of `max_batch` (uniform and variable, with and without `trade_speed_for_memory`), warm start (absolute, cumulative, float32), `failure_fraction` raises (constructor, call, a per-call `error_norm`; a per-call norm-family `error_norm` allows it), bound and parameter gradients, no four-way test before the first split, no extra points where one halving suffices (T_{k-1}(2t - 1) on one starting subinterval, gk15, gk21, cc33; failed with the former threshold 1e4) |
+| `test_split_statistics.py` | `n_start_steps` / `n_start_steps_split` / `max_split_depth` on integrands with known answers; `converged` against a hand-computed tolerance check (absolute and cumulative, with `y0`), in `failure_fraction` mode (including a NaN component), against the final integral, and its warning (numbers, output component, remedies; subintervals too narrow to halve named by place, without `state=`: a jump with zero tolerances in float64 and float32, 1/(t - 0.5)^2 near 0.5 with `atol=1e-6`, and both kinds with a cap in one call); `converged` without the rounding floor (float32 exp at `atol=1e-12`: floor-limited in every mode and `take_gradient`, not converged, nothing refined; zero tolerances not converged and finite; a zero output with `failure_fraction` and `atol=0` converges; `sin(2 pi t)` at `atol=0` offers only `atol`; floor-limited and NaN both named; the float32 corner `|100 pi cos(pi t + 0.7)|`), and below the integral's resolution (the warning alone when no step fails; float32 `rtol` 1e-7 met, 5e-8 not; `failure_fraction` against `mesh_failure_tolerance`); `max_adaptive_splits` type check; `split_rule="accelerate"`: validation, exact integrals (Lorentzian, jump, sin(2e4 t); gk21, gk15, gk7, cc17; both `take_gradient`), fewer points and passes on sin(2e4 t), unchanged on a kink, independent of `max_batch` (uniform and variable, with and without `trade_speed_for_memory`), warm start (absolute, cumulative, float32), `failure_fraction` raises (constructor, call, a per-call `error_norm`; a per-call norm-family `error_norm` allows it), bound and parameter gradients, no four-way test before the first split, no extra points where one halving suffices (T_{k-1}(2t - 1) on one starting subinterval, gk15, gk21, cc33; failed with the former threshold 1e4) |
 | `test_hard_integrands.py` | Every integrand of `integrand_dict` / `hard_integrand_dict` agrees across torch, NumPy and JAX (`xp`); the hard ones' exact solutions match `scipy.integrate.quad` on two intervals; gk21 reaches `atol = 1e-8` on each |
 
 **Snapshot tests** are the regression net for internal refactors: the
@@ -419,11 +419,23 @@ is a boolean array where `True` means the panel still needs evaluation.
    `split_counts` (per-barrier count of halvings, 0 = starting step; a split
    in four adds 2);
    judge every recorded step against the final integral with
-   `_record_error_check` (the same helper the in-loop re-check uses) to set
-   `converged`, logging `_warn_not_converged` when it is `False` (a NaN/Inf
-   error counts as failing; its remedies depend on why each failing
-   subinterval was not refined, from `_splittable` with and without the cap:
-   too narrow to halve (named by place; no `state=`), at the cap, or refinable); then, unless `build_state_mesh=False` (then
+   `_record_error_check` (the same helper the in-loop re-check uses) twice:
+   `converged` from `use_floor=False` (the requested tolerance alone; the
+   floor is then `torch.finfo(dtype).tiny`, so a zero tolerance divides by it:
+   an error of exactly 0 passes, any other fails, and non-finite means a real
+   NaN/Inf), and the loop's rule (with the floor) to tell floor-limited steps
+   (fail without the floor, pass with it); `converged` is also False when
+   `_below_resolution` (the tolerance below the unit roundoff of the
+   integral, `max(atol, rtol R(|I|)) < R(eps/2 |I|)`; for `failure_fraction`
+   the fraction of such components over `mesh_failure_tolerance`), all in the
+   one read of the device. `_warn_not_converged` logs when it is `False` (a
+   NaN/Inf error counts as failing; its remedies depend on why each failing
+   subinterval was accepted: through the rounding floor (the smallest `atol`
+   they meet, `rtol` only when it can help, float64; `state=` does not help),
+   else, from `_splittable` with and without the cap: too narrow to halve
+   (named by place; no `state=`), at the cap, or refinable; with
+   `_below_resolution` the message starts with the resolution, and is only
+   that when no step fails); then, unless `build_state_mesh=False` (then
    `state.mesh` is None), compute the optimal mesh (`state.mesh`) via
    `_get_optimal_mesh` (prune low-error pairs, refine
    high-error gaps), returned for the caller to pass to a later call.
@@ -480,8 +492,9 @@ read of the device: the positions of the failures that `_splittable` allows;
 the loop learns from their count, on the host, whether any is split), and
 those failures are split in the same mesh update (`extra_split_idxs`)
 and removed from the record (`_remove_failed_record_panels`). Step 7 and the
-final `converged` check use the same `_record_error_check`, so in absolute
-mode the three cannot disagree through rounding (in cumulative mode the
+final check's loop-rule judgement use the same `_record_error_check`, so in
+absolute mode the three cannot disagree through rounding (`converged` itself
+judges without the floor, on purpose) (in cumulative mode the
 tolerance, the norm of the running sums, is reduced as rows of different
 arrays and can still differ in its last bit for D > 1). A fixed
 `error_integral_reference` turns Step 4b off; with `enforce_convergence`, Step 7
@@ -494,8 +507,14 @@ its review record were deleted once done; they are in commit `f6f74d3`
 
 Both families accept a panel with any non-finite (NaN/Inf) element (splitting
 cannot fix it; see `_adaptively_increase_mesh`) and apply a scipy-style
-machine-precision **rounding floor** (`_round_floor`) so refinement stops once a
-panel's error is at/below round-off. The scheme is set at construction
+machine-precision **rounding floor** (`_round_floor`, 50 eps |contribution|,
+on the tolerance) so refinement stops once a panel's error is at/below it. It
+is a stopping rule, not a measurement of rounding (far above it for integrands
+computed to full precision, far below for ill-conditioned ones), and
+`converged` does not count it (see the final check). The ratio helpers take
+the floor tensor (`_reduced_errors(e, floor)`,
+`_error_ratios_failure_fraction(abs_err, floor, ...)`), built in
+`_compute_error_ratios` (`finfo.tiny` when `mesh_quadratures` is None). The scheme is set at construction
 (`error_norm=`, `mesh_failure_tolerance=`) and overridable per call in
 `integrate()`. `_compute_error_ratios` dispatches to `_error_ratios_norm` /
 `_error_ratios_failure_fraction`; `_accept_reject_masks` turns the result into

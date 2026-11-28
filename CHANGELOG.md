@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **`converged` judges the requested tolerance, not the rounding floor.** Refinement still stops when a subinterval's error estimate is below the rounding floor, 50 times the machine epsilon times its contribution (about 6e-6 of it in float32), so the integral, the mesh, the state and the calls of `f` are unchanged. But a subinterval accepted only because of the floor has not met `atol`/`rtol`, and the call is now reported as not converged, with a warning that names those subintervals and the smallest `atol` (and `rtol`, when one can help) they meet. A call is also not converged when its tolerance is below the resolution of the integral in its dtype, $u|I|$ with $u = \varepsilon/2$ (for `error_norm="failure_fraction"`, when the fraction of such components exceeds `mesh_failure_tolerance`). SciPy's `quad_vec` reports the same situation as status 2 ("rounding error"), `success=False`. What now reports `converged=False`: float32 calls with a tolerance below about 6e-6 of the integral (a popcornn path integral at `atol=1e-6` on an integral of 131 returned an error of 36 machine epsilons and `converged=True`); calls with `atol=0` whose integral, or in cumulative mode running integral, is near zero (`rtol` times it cannot be met; only `atol` helps); calls with `atol=rtol=0` that converged before only through the floor. Calling again with `state=` does not change such a result. See "`converged` is False" in the user guide.
+
+### Fixed
+
+- **`error_norm="failure_fraction"` with `atol=0` and an output component that is identically zero** reported every subinterval as non-finite (its error and tolerance are both 0, and 0/0 is NaN) and `converged=False`, with NaN in the warning. A zero error now meets a zero tolerance in the final check.
+
 ## [2.1.0] - 2026-11-27
 
 ### Added

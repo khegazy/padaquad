@@ -162,10 +162,12 @@ class IntegrationResult:
         The offset added to the integral, after conversion to the solver's
         dtype and device. Shape ``[D]``.
     converged : bool or None
-        ``True`` if every accepted subinterval meets the tolerance judged
-        against the final integral (in cumulative mode, the final running
-        integral through it); otherwise ``False``, with a logged warning.
-        See :ref:`ug-convergence`.
+        ``True`` if every accepted subinterval meets the requested tolerance
+        judged against the final integral (in cumulative mode, the final
+        running integral through it), without the rounding floor that stops
+        refinement, and the tolerance is not below the integral's resolution
+        in the dtype; otherwise ``False``, with a logged warning. It is judged
+        from error estimates, not true errors. See :ref:`ug-convergence`.
     n_start_steps : int or None
         Number of subintervals in the starting mesh (the given ``mesh``, cut to
         the bounds, or a new random one).

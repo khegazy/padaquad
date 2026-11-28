@@ -126,6 +126,28 @@ not checked (it would need each subinterval's actual error against its
 estimate). Before 2.0.0 (benchmark branch, 2026-11-24) the same integrand gave
 3e-5 with one seed.
 
+### Corners (2026-11-27)
+
+`f(t) = |100 pi cos(pi t + phi)|` (one corner, where the cosine changes sign),
+12 values of `phi` from 0.05 to 1.5, seeds 0 to 9, gk21, `rtol=0`, PadaQuad
+2.1.0, CPU. Exact integral: the total variation of `100 sin(pi t + phi)`.
+
+- float64, `atol=1e-6`: the error is above `atol` in 19 of 120 runs, by up
+  to 30 times, every one with `converged=True`. In the worst run the
+  subinterval holding the corner (at 0.61 of its width) has an error estimate
+  37 times below its true error.
+- float32, `atol=1e-3`: 13 of 120 runs above `atol`; in the worst, the
+  estimate is 87 times below the true error.
+- float64, `atol=1e-9`: the worst run is 7,234 times over `atol`. Its corner
+  lies at 0.99847 of its subinterval, outside the outermost node (0.99783), so
+  every node sees one smooth branch: a feature between nodes, as in cases 2
+  and 3 above.
+
+The first two are accidentally small estimates at a corner, the case
+{cite:p}`gonnet2012` (Sec. 2.5) names: both rules have errors of similar size
+there, and their difference can nearly cancel. The script was in a scratch
+directory of that session; the description above is enough to rebuild it.
+
 ## Why it happens
 
 The error estimate of every method is the difference between two rules of
@@ -171,6 +193,15 @@ need them, which is why they are options for the user to decide.
 5. **Detect unresolved subintervals from the values**, for example from how
    the method's interpolant's coefficients decay: an idea, not checked
    against any paper or measurement here.
+
+6. **QUADPACK's rescaling of the error estimate** (`dqk21.f`, used by SciPy's
+   `quad_vec`; {cite:p}`gonnet2012`, Eq. (26)): the estimate is raised when
+   the two rules disagree by a visible fraction of how much f varies on the
+   subinterval, and lowered when they agree far better. With it, the
+   float64 corner runs above go from 19 to 3 over `atol`, at 24 % more
+   subintervals evaluated; smooth integrands cost nothing more. It does not
+   see a feature between nodes. Plan:
+   `docs/issues/2026-11-28-quadpack-error-rescaling-plan.md`.
 
 ## References
 

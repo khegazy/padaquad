@@ -20,16 +20,32 @@ the absolute and relative tolerances, $I$ is the integral (see
 machine epsilon of the dtype ($2.2 \times 10^{-16}$ in float64,
 $1.2 \times 10^{-7}$ in float32).
 
-The last term is the **rounding floor**: rounding alone makes an error of
-about this size on a subinterval, so the tolerance is never set below it, and
-refinement stops once a subinterval's error is at rounding level. This matters
-when the requested tolerance is smaller than the dtype can resolve. SciPy's
+The last term is the **rounding floor**. It decides when refinement stops:
+once a subinterval's error estimate is below it, the subinterval is accepted
+instead of being split again, which matters when the requested tolerance is
+smaller than the dtype can resolve. Its size, 50 times the machine epsilon, is
+QUADPACK's {cite:p}`quadpack_netlib`; it is a fixed multiple, not a
+measurement of rounding. For an integrand computed to full precision the
+rounding error of the error estimate is typically below $\varepsilon\,|s_k|$,
+far below the floor, so the floor can accept a subinterval whose estimate
+still means something; for an integrand whose values lose precision, such as
+$\sin(2\cdot10^4 t^2)$ in float32, rounding can be far larger than the floor.
+
+A subinterval accepted only because of the floor has not met the requested
+tolerance, so `converged` does not count the floor: it is `True` only when
+every subinterval meets $\max(\text{atol}, \text{rtol}\,|I|)$ itself
+({ref}`ug-convergence`). It also requires a tolerance the result can meet: no
+number in the dtype is closer to the integral than its rounding,
+$u\,|I|$ with $u = \varepsilon / 2$ the unit roundoff, so a tolerance below
+that makes `converged` `False` too. SciPy's
 `scipy.integrate.quad_vec` has a similar floor {cite:p}`scipy_quadvec`, with
 three differences: it uses $50\,\varepsilon$ times the integral of $|f|$ over
 the subinterval rather than the absolute value of the subinterval's
 contribution; it raises the error estimate rather than the tolerance; and it
 applies the floor only when it is larger than the smallest positive double.
-QUADPACK also rescales its error estimate {cite:p}`quadpack_netlib`, which
+When its error stays above the tolerance because of rounding, `quad_vec`
+stops with status 2, "Target precision could not be reached due to rounding
+error", and `success=False`, as `converged=False` does here. QUADPACK also rescales its error estimate {cite:p}`quadpack_netlib`, which
 PadaQuad does not.
 
 The error estimate measures the embedded method's error, so it is usually much
@@ -217,7 +233,8 @@ The relative tolerance multiplies a reference value of the integral:
   reference is dropped once every subinterval is accepted: the subintervals
   that fail against the integral are split, and the integration continues
   against the running total until it converges, or until
-  `max_adaptive_splits` or a non-finite value stops the refinement.
+  `max_adaptive_splits`, the rounding floor or a non-finite value stops the
+  refinement.
 - **Cumulative mode** (`use_absolute_error_ratio=False`): the running integral
   from `mesh_init` through each subinterval, as in ODE solvers. Tolerances then
   change along the domain; where the running integral passes through zero, the

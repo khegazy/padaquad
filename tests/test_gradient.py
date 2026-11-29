@@ -38,7 +38,7 @@ class TestGradientFlowRKIntegral:
         b = torch.tensor([[[0.5], [0.5]]])
         y0 = torch.tensor([0.0])
 
-        integral, _rk_steps = _RK_integral(h, y, b, y0)
+        integral, _rk_steps, _ = _RK_integral(h, y, b, y0)
         integral.sum().backward()
 
         assert y.grad is not None
@@ -51,7 +51,7 @@ class TestGradientFlowRKIntegral:
         b = torch.tensor([[[0.5], [0.5]]])
         y0 = torch.tensor([0.0], requires_grad=True)
 
-        integral, _rk_steps = _RK_integral(h, y, b, y0)
+        integral, _rk_steps, _ = _RK_integral(h, y, b, y0)
         integral.sum().backward()
 
         assert y0.grad is not None
@@ -65,7 +65,7 @@ class TestGradientFlowRKIntegral:
         b = torch.tensor([[[0.5], [0.5]]])
         y0 = torch.tensor([0.0])
 
-        integral, _rk_steps = _RK_integral(h, y, b, y0)
+        integral, _rk_steps, _ = _RK_integral(h, y, b, y0)
         # integral = y0 + h * (b0*a + b1*a) = 0 + 1*(0.5a + 0.5a) = a
         integral.sum().backward()
 
@@ -79,7 +79,7 @@ class TestGradientFlowRKIntegral:
         b = torch.tensor([[[0.5], [0.5]]])
         y0 = torch.tensor([0.0])
 
-        _integral, _rk_steps = _RK_integral(h, y, b, y0)
+        _integral, _rk_steps, _ = _RK_integral(h, y, b, y0)
 
         assert y.grad is None
 

@@ -20,7 +20,7 @@ class TestRKIntegralBasic:
         b = torch.tensor([[[0.5], [0.5]]])  # [1, 2, 1]
         y0 = torch.tensor([0.0])
 
-        integral, rk_steps = _RK_integral(h, y, b, y0)
+        integral, rk_steps, _ = _RK_integral(h, y, b, y0)
 
         assert torch.allclose(integral, torch.tensor([1.0]))
         assert torch.allclose(rk_steps, torch.tensor([[1.0]]))
@@ -34,7 +34,7 @@ class TestRKIntegralBasic:
         b = b_vals.unsqueeze(0).unsqueeze(-1)  # [1, 3, 1]
         y0 = torch.tensor([0.0], dtype=torch.float64)
 
-        integral, _ = _RK_integral(h, y, b, y0)
+        integral, _, _ = _RK_integral(h, y, b, y0)
 
         assert torch.allclose(integral, torch.tensor([0.5], dtype=torch.float64))
 
@@ -45,7 +45,7 @@ class TestRKIntegralBasic:
         b = torch.tensor([[[0.5], [0.5]]])  # [1, 2, 1] broadcast over N
         y0 = torch.tensor([0.0])
 
-        integral, rk_steps = _RK_integral(h, y, b, y0)
+        integral, rk_steps, _ = _RK_integral(h, y, b, y0)
 
         assert torch.allclose(integral, torch.tensor([1.0]))
         assert torch.allclose(rk_steps, torch.tensor([[0.5], [0.5]]))
@@ -57,7 +57,7 @@ class TestRKIntegralBasic:
         b = torch.tensor([[[0.5], [0.5]]])
         y0 = torch.tensor([5.0])
 
-        integral, _ = _RK_integral(h, y, b, y0)
+        integral, _, _ = _RK_integral(h, y, b, y0)
 
         assert torch.allclose(integral, torch.tensor([6.0]))
 
@@ -68,7 +68,7 @@ class TestRKIntegralBasic:
         b = torch.tensor([[[0.5], [0.5]]])  # [1, 2, 1]
         y0 = torch.tensor([0.0, 0.0])
 
-        integral, rk_steps = _RK_integral(h, y, b, y0)
+        integral, rk_steps, _ = _RK_integral(h, y, b, y0)
 
         assert integral.shape == (2,)
         assert torch.allclose(integral, torch.tensor([1.0, 2.0]))
@@ -81,7 +81,7 @@ class TestRKIntegralBasic:
         b = torch.tensor([[[0.5], [0.5]]])
         y0 = torch.tensor([3.0])
 
-        integral, rk_steps = _RK_integral(h, y, b, y0)
+        integral, rk_steps, _ = _RK_integral(h, y, b, y0)
 
         assert torch.allclose(integral, torch.tensor([3.0]))  # y0 only
         assert torch.allclose(rk_steps, torch.tensor([[0.0]]))
@@ -99,7 +99,7 @@ class TestRKIntegralBasic:
         )  # [2, 3, 1]
         y0 = torch.tensor([0.0])
 
-        integral, rk_steps = _RK_integral(h, y, b, y0)
+        integral, rk_steps, _ = _RK_integral(h, y, b, y0)
 
         # Step 0: h=1, sum(b*y) = 0.25+0.5+0.25 = 1.0, contribution = 1.0
         # Step 1: h=1, sum(b*y) = 1/6+4/6+1/6 = 1.0, contribution = 1.0
@@ -121,7 +121,7 @@ class TestRKIntegralShapes:
         b = torch.ones(1, C, 1) / C
         y0 = torch.zeros(D)
 
-        integral, rk_steps = _RK_integral(h, y, b, y0)
+        integral, rk_steps, _ = _RK_integral(h, y, b, y0)
 
         assert integral.shape == (D,)
         assert rk_steps.shape == (N, D)
@@ -148,7 +148,7 @@ def test_blocks_give_the_same_bits(monkeypatch, N, dtype):
         monkeypatch.setattr(qbase, "_BLOCK_BYTES", 3 * C * D * y.element_size())
         blocks = _RK_integral(h, y, b, y0)
         monkeypatch.undo()
-        for x, z in zip(one, blocks, strict=True):
+        for x, z in zip(one[:2], blocks[:2], strict=True):
             assert torch.equal(x, z)
         assert blocks[1].shape == (N, D)
         assert torch.equal(one[1], h * torch.sum(b * y, dim=1))

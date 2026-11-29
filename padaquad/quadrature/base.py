@@ -57,7 +57,7 @@ import torch
 
 from padaquad.base import DEFAULT_METHODS, SolverBase, steps
 from padaquad.distributed import DistributedEnvironment, _resolve_device
-from padaquad.methods import _get_method
+from padaquad.methods import UNIFORM_METHODS, _get_method
 from padaquad.quadrature.memory import (
     _GB,
     _GROWTH,
@@ -92,7 +92,9 @@ def _RK_integral(
     y: torch.Tensor,
     tableau_b: torch.Tensor,
     y0: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    deviation: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """
     Apply the method's weights to a batch of subintervals and sum the results.
 
@@ -117,26 +119,76 @@ def _RK_integral(
         Weights of each node, from ``MethodClass.weights``. Shape: [N, C, 1].
     y0 : torch.Tensor
         Value added to the total. Shape: [D].
+    deviation : bool
+        If True, also return each subinterval's deviation sum
+        ``h_i * sum_j |b_ij| |y_ij - sum_k b_ik y_ik|``, detached: the integral
+        of |f - mean| that QUADPACK's rescaling of the error estimate divides
+        by (``resasc`` in ``dqk21.f``; SciPy's ``dabs``). The mean is the
+        weighted row sum, not ``RK_steps / h``, which is undefined for a
+        zero-width row. Default: False.
 
     Returns
     -------
-    tuple[torch.Tensor, torch.Tensor]
-        Tuple ``(integral, RK_steps)``: the total ``y0`` plus all
-        contributions [D], and the contribution of each subinterval [N, D].
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor or None]
+        Tuple ``(integral, RK_steps, deviations)``: the total ``y0`` plus all
+        contributions [D], the contribution of each subinterval [N, D], and
+        the deviation sums [N, D] (None without ``deviation``).
     """
     # Weighted sum over the C nodes (dim 1) of each subinterval, scaled by its
     # width, in blocks of rows (one block when N = 0, giving an empty sum).
     row_bytes = y.shape[1:].numel() * y.element_size()
     rows = max(1, _BLOCK_BYTES // max(1, row_bytes))
-    sums = [
-        torch.sum(tableau_b[i : i + rows] * y[i : i + rows], dim=1)
-        for i in range(0, max(1, len(y)), rows)
-    ]
+    sums, deviations = [], []
+    for i in range(0, max(1, len(y)), rows):
+        b, y_block = tableau_b[i : i + rows], y[i : i + rows]
+        sums.append(torch.sum(b * y_block, dim=1))
+        if deviation:
+            mean = sums[-1].detach().unsqueeze(1)
+            deviations.append(
+                torch.sum(b.abs() * (y_block.detach() - mean).abs(), dim=1)
+            )
     RK_steps = h * (sums[0] if len(sums) == 1 else torch.cat(sums))
     logger.debug("RK_steps shape=%s values=%s", RK_steps.shape, RK_steps)
     # Sum all step contributions to get the total integral
     integral = y0 + torch.sum(RK_steps, dim=0)
-    return integral, RK_steps
+    if not deviation:
+        return integral, RK_steps, None
+    return integral, RK_steps, h.detach() * torch.cat(deviations)
+
+
+def _rescale_error(error: torch.Tensor, deviation: torch.Tensor) -> torch.Tensor:
+    """
+    Raise each error estimate to QUADPACK's rescaled one where that is larger.
+
+    QUADPACK's Gauss-Kronrod rules replace the estimate ``e = K - G`` by
+    ``R * min(1, (200 |e| / R)**1.5)``, with R the deviation sum of
+    ``_RK_integral`` (``dqk21.f``; :cite:p:`gonnet2012`, Eq. (26)). Below the
+    break-even ``|e| / R = 200**-3`` that lowers the estimate; PadaQuad keeps
+    the larger of the two (inflate-only), since lowering it made
+    ``converged=True`` with errors far above the tolerance in float64
+    (:ref:`ug-error-rescaling`). Applied per output component.
+
+    Parameters
+    ----------
+    error : torch.Tensor
+        Error estimates ``K - G`` of the subintervals, signed. Shape: [N, D].
+    deviation : torch.Tensor
+        Deviation sums R of the same subintervals, >= 0. Shape: [N, D].
+
+    Returns
+    -------
+    torch.Tensor
+        The estimates, with the sign of ``error``. Unchanged where ``error``
+        or R is 0 (exactly constant values) or R is not finite; NaN where
+        ``error`` is NaN. Shape: [N, D].
+    """
+    magnitude = error.abs()
+    usable = (deviation != 0) & (magnitude != 0) & torch.isfinite(deviation)
+    R = torch.where(usable, deviation, 1.0)
+    rescaled = R * torch.clamp(200.0 * magnitude / R, max=1.0) ** 1.5
+    return torch.where(
+        usable, torch.sign(error) * torch.maximum(magnitude, rescaled), error
+    )
 
 
 def _keep_rows(x: torch.Tensor, idx: torch.Tensor, in_place: bool) -> torch.Tensor:
@@ -280,6 +332,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         limit_benchmark_time: bool = True,
         max_adaptive_splits: int | None = None,
         split_rule: str = "halve",
+        rescale_error: bool | None = None,
         use_absolute_error_ratio: bool = True,
         error_norm: str | Callable[[torch.Tensor], torch.Tensor] = "2",
         mesh_failure_tolerance: float = 0.0,
@@ -362,6 +415,20 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             and passes on integrands that need many levels of refinement.
             ``"accelerate"`` with ``error_norm="failure_fraction"`` raises
             ``ValueError``.
+        rescale_error : bool or None
+            Whether to raise each subinterval's error estimate to QUADPACK's
+            rescaled one where that is larger (see :ref:`the user guide
+            <ug-error-rescaling>`). The raised estimate is much less often too
+            small at corners, jumps and other features the method does not
+            resolve, at a few percent more evaluations of f in float64. None
+            (default) means True when the solver's dtype is float64 and False
+            when it is float32, where rounding errors of f are raised too and
+            the evaluations grew 2.7 to 3.3 times (measured); the dtype is the
+            one each call runs in. Only for the methods with
+            ``supports_rescaling`` (gk7, gk15, gk21, gk31, cc17, cc33); None
+            leaves the others unchanged, and True raises ``ValueError`` for
+            them. The integral on a given mesh does not change, only the error
+            estimates and the decisions made from them.
         use_absolute_error_ratio : bool
             If True (default), the relative tolerance uses the whole integral;
             if False, the running integral from ``mesh_init`` through each
@@ -402,12 +469,15 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             If an argument is passed by position, a keyword is not an option
             of the solver, or ``limit_benchmark_time``,
             ``use_absolute_error_ratio``, ``runtime_checks`` or
-            ``output_speed_info`` is not a bool (Python or NumPy).
+            ``output_speed_info`` is not a bool (Python or NumPy), or
+            ``rescale_error`` is neither a bool nor None.
         ValueError
             If ``remove_cut`` is not below 1, ``merge_rule`` is not one of
             ``"predicted"``, ``"power_law"`` and ``"sum"``,
             ``split_rule="accelerate"`` is given with
-            ``error_norm="failure_fraction"``, or another option is invalid.
+            ``error_norm="failure_fraction"``, ``rescale_error=True`` is
+            given for a method without ``supports_rescaling``, or another
+            option is invalid.
         """
         unknown = set(distributed_options) - _DISTRIBUTED_OPTIONS
         if unknown:
@@ -428,6 +498,8 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             runtime_checks=runtime_checks,
             output_speed_info=output_speed_info,
         )
+        if rescale_error is not None:
+            self._check_bools(rescale_error=rescale_error)
         super().__init__(
             method=DEFAULT_METHODS[self.sampling_type] if method is None else method,
             atol=atol,
@@ -463,6 +535,13 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         self.init_max_batch = max_batch
         self.init_max_adaptive_splits = max_adaptive_splits
         self.init_split_rule = split_rule
+        if rescale_error and not self.method.supports_rescaling:
+            raise ValueError(
+                f"rescale_error=True needs a method that supports it, one of "
+                f"{[n for n, m in UNIFORM_METHODS.items() if m.supports_rescaling]}; "
+                f"{self.method_name!r} does not."
+            )
+        self.rescale_error = rescale_error
         self.use_absolute_error_ratio = use_absolute_error_ratio
 
         # Construction-time defaults; the active values live in self.error_norm
@@ -698,6 +777,24 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             self.method.node_fractions().unsqueeze(-1),
         )
 
+    @property
+    def _rescales(self) -> bool:
+        """
+        Whether this call's error estimates are rescaled (``rescale_error``).
+
+        Resolved on every use, since a call can change the solver's dtype
+        (``set_dtype_by_input``): None means True in float64 for a method with
+        ``supports_rescaling``, else False.
+
+        Returns
+        -------
+        bool
+            True to raise the estimates with ``_rescale_error``.
+        """
+        if self.rescale_error is None:
+            return self.method.supports_rescaling and self.dtype == torch.float64
+        return bool(self.rescale_error)
+
     def _calculate_integral(
         self,
         t: torch.Tensor,
@@ -745,13 +842,19 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             y0 = torch.zeros(1, device=self.device, dtype=self.dtype)
         b, b_error = self.method.weights(t)
         h = mesh_right - mesh_left
-        integral, mesh_quadratures = _RK_integral(h, y, b, y0=y0)
-        integral_error, mesh_quadrature_errors = _RK_integral(h, y, b_error, y0=y0)
+        integral, mesh_quadratures, deviations = _RK_integral(
+            h, y, b, y0=y0, deviation=self._rescales
+        )
+        integral_error, mesh_quadrature_errors, _ = _RK_integral(h, y, b_error, y0=y0)
+        mesh_quadrature_errors = mesh_quadrature_errors.detach()
+        if deviations is not None:
+            mesh_quadrature_errors = _rescale_error(mesh_quadrature_errors, deviations)
+            integral_error = y0 + torch.sum(mesh_quadrature_errors, dim=0)
         return MethodOutput(
             integral=integral,
             integral_error=integral_error.detach(),
             mesh_quadratures=mesh_quadratures,
-            mesh_quadrature_errors=mesh_quadrature_errors.detach(),
+            mesh_quadrature_errors=mesh_quadrature_errors,
             h=h,
         )
 

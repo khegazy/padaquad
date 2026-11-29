@@ -220,21 +220,29 @@ floor. Decision E (section 4) decides what to do about it, from Task 0.
    - *The computation.* The interpolated values at the merged nodes are linear
      in the stored ones, $\hat y = M_L y_L + M_R y_R$, so their deviation from
      the row-sum mean is too: $\hat y - \mathbf 1 b^\top \hat y = A_L y_L +
-     A_R y_R$ with $A_s = (I - \mathbf 1 b^\top) M_s$, two [C, C] matrices per
-     width ratio, built and cached beside today's vectors (the vectors are
-     computed as today, so their bits do not change). $\hat R = H \sum_j
-     |b_j|\,|(A_L y_L + A_R y_R)_j|$, and the prediction becomes
-     $\max(\tilde e(\hat E, \hat R), |\hat Q - Q_L - Q_R|)$ with $\tilde e$ the
-     same `_rescale_error`.
-   - *Memory bound.* Inside each of today's chunks of `_MERGE_CHUNK // D`
-     pairs, $\hat R$ is formed in sub-chunks of `_MERGE_CHUNK // (C D)` pairs,
-     so the matrices gathered per pair ([P, 2, C, C]) and the interpolated
-     values ([P, C, D]) hold at most about $2 \cdot 2^{16} C \cdot 8$ B (22 MB
-     for gk21, 33 MB for gk31, 35 MB for cc33) whatever the record's size or
-     D; $\hat R$ of a chunk is [P, D], 0.5 MB. No [N, D] array is added to the
-     end-of-call peak. The review's 462 MB was a gather of matrices for a
-     whole chunk of $2^{16}$ pairs. With rescaling off none of this runs, and
-     the prediction is today's bit for bit.
+     A_R y_R$ with $A_s = M_s - \mathbf 1 \alpha_s^\top$ ($\alpha_s = b^\top
+     M_s$ is today's integral vector). With the row weights folded in,
+     $\tilde A_s = \mathrm{diag}(|b|) A_s$, $\hat R = H \sum_j |(\tilde A_L y_L +
+     \tilde A_R y_R)_j|$. So `_merged_pair_weights` returns, with rescaling on,
+     $2 + C$ rows per side instead of 2 (today's $\alpha, \gamma$, then the
+     rows of $\tilde A$), [R, 2, 2 + C, C], cached as today (the cache is
+     reset with the dtype, which decides `rescale_error=None`). The one `bmm`
+     per side then gives $\hat Q$, $\hat E$ and the deviations together, and
+     the prediction is $\max(|\tilde e(\hat E, \hat R)|, |\hat Q - Q_L -
+     Q_R|)$ with the same `_rescale_error`.
+   - *Memory bound.* With rescaling on, the chunks hold `_MERGE_CHUNK // (C
+     D)` pairs instead of `_MERGE_CHUNK // D`, so the gathered weights, [P, 2,
+     2 + C, C], hold $2^{17}(C + 2) \cdot 8$ B / D (24 MB for gk21, 35 MB for
+     gk31, 37 MB for cc33 at D = 1), against today's [P, 2, 2, C] of
+     $2^{18} C \cdot 8$ B / D (44 MB for gk21): no more than today's
+     prediction, whatever the record's size. The weights built for a chunk's
+     distinct ratios are at most as large, and smaller than today's worst
+     case (every pair its own ratio), since the chunks are C times smaller.
+     No [N, D] array is added to the end-of-call peak. The review's 462 MB
+     was a gather of [C, C] matrices for a chunk of $2^{16}$ pairs. With
+     rescaling off the chunks and weights are today's, and the prediction is
+     today's bit for bit. The cost is time: C times more chunks and about
+     $(C + 2)/2$ times the multiply-adds; Task 3 measures it.
    - *F2 (bounds) was not chosen:* it needs each subinterval's $R$, one more
      pass over the stored values and an [N, D] array (or the same chunks), so
      it saves little memory against the bound above, and it is approximate.
@@ -267,9 +275,9 @@ Decided by the user on 2026-11-29, after Task 0 (section 5):
   improves in float64 with no new false `converged=True`.
 - **D: option 0** (today's four-piece rule on the rescaled ratio; no code).
 - **F: F1.** The user was concerned about its memory and asked that the mesh
-  update not re-evaluate f. Design item 7 answers both (sub-chunks of bounded
-  size, no [N, D] array added, no call of f); the user confirms it before
-  Task 3.
+  update not re-evaluate f. Design item 7 answers both (chunks C times
+  smaller, so the temporaries stay below today's; no [N, D] array added; no
+  call of f); the user confirms it before Task 3.
 
 ## Global constraints
 
@@ -418,8 +426,8 @@ Wait for the user's confirmation of design item 7 before this task.
     at the merged nodes, to 1e-12.
   - `test_prediction_unchanged_without_rescaling`: with `rescale_error=False`,
     `_predict_merged_errors` bit for bit today's (the vectors' path).
-  - `test_rescaled_prediction_in_sub_chunks`: the same prediction bit for bit
-    with `_MERGE_CHUNK` lowered so that sub-chunks hold one pair, and as is.
+  - `test_rescaled_prediction_in_chunks`: the same prediction bit for bit
+    with `_MERGE_CHUNK` lowered so that a chunk holds one pair, and as is.
   - `test_warm_start_fixed_point_with_rescaling`: corner integrand, gk21,
     float64, `atol=1e-8`; calls 3 to 5 from `state=` have
     `n_start_steps_split == 0` and the same `state.mesh`.

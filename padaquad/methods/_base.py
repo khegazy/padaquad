@@ -125,10 +125,19 @@ class MethodClass(ABC):
         Keys of ``docs/references.bib`` for the sources of the method's
         nodes, weights and error weights; the documentation's methods table
         cites them.
+    supports_rescaling : bool
+        Whether a solver may raise the method's error estimate to QUADPACK's
+        rescaled one (the solver option ``rescale_error``,
+        :ref:`ug-error-rescaling`). True for the methods it was measured on:
+        gk7, gk15, gk21, gk31, cc17 and cc33.
     """
 
     def __init__(
-        self, degree: int, error_exponent: int, references: tuple[str, ...] = ()
+        self,
+        degree: int,
+        error_exponent: int,
+        references: tuple[str, ...] = (),
+        supports_rescaling: bool = False,
     ) -> None:
         """
         Initialize with the method's degree, error exponent and sources.
@@ -141,13 +150,16 @@ class MethodClass(ABC):
             The power k of the error estimate's :math:`h^k` scaling, >= 2.
         references : tuple of str
             Keys of ``docs/references.bib`` for the method's sources. Default: ().
+        supports_rescaling : bool
+            Whether a solver may rescale the error estimate (``rescale_error``).
+            Default: False.
 
         Raises
         ------
         ValueError
             If ``degree`` is not an int >= 0, ``error_exponent`` is not an
-            int >= 2 (k = d + 2 with d >= 0), or ``references`` is not a tuple
-            of strings.
+            int >= 2 (k = d + 2 with d >= 0), ``references`` is not a tuple
+            of strings, or ``supports_rescaling`` is not a bool.
         """
         for name, value, minimum in (
             ("degree", degree, 0),
@@ -166,9 +178,15 @@ class MethodClass(ABC):
                 f"{type(self).__name__}: references must be a tuple of str, "
                 f"got {references!r}"
             )
+        if not isinstance(supports_rescaling, bool):
+            raise ValueError(
+                f"{type(self).__name__}: supports_rescaling must be a bool, "
+                f"got {supports_rescaling!r}"
+            )
         self.degree = degree
         self.error_exponent = error_exponent
         self.references = references
+        self.supports_rescaling = supports_rescaling
 
     @property
     def order(self) -> int:
@@ -470,6 +488,7 @@ class UniformMethodClass(MethodClass):
         error_exponent: int,
         tableau: _Tableau,
         references: tuple[str, ...] = (),
+        supports_rescaling: bool = False,
     ) -> None:
         """
         Initialize with the method's degree, error exponent and tableau.
@@ -484,15 +503,19 @@ class UniformMethodClass(MethodClass):
             The node fractions ``c``, weights ``b`` and error weights ``b_error``.
         references : tuple of str
             Keys of ``docs/references.bib`` for the method's sources. Default: ().
+        supports_rescaling : bool
+            Whether a solver may rescale the error estimate (``rescale_error``).
+            Default: False.
 
         Raises
         ------
         ValueError
             If ``degree`` is not an int >= 0, ``error_exponent`` is not an
-            int >= 2, or the node fractions are not a 1-D tensor of
-            non-decreasing values in [0, 1], not all equal.
+            int >= 2, ``supports_rescaling`` is not a bool, or the node
+            fractions are not a 1-D tensor of non-decreasing values in [0, 1],
+            not all equal.
         """
-        super().__init__(degree, error_exponent, references)
+        super().__init__(degree, error_exponent, references, supports_rescaling)
         self.tableau = tableau
         self._check_node_fractions()
 

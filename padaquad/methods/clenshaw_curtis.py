@@ -162,6 +162,7 @@ _CLENSHAW_CURTIS_9 = UniformMethodClass(
 )
 # CC_16 (17 nodes): degree 17, error vs CC_8 (9 nodes, degree 9)
 _CLENSHAW_CURTIS_17 = UniformMethodClass(
+    supports_rescaling=True,  # measured: user guide, ug-error-rescaling
     references=("trefethen2008",),
     degree=17,
     error_exponent=11,
@@ -169,6 +170,7 @@ _CLENSHAW_CURTIS_17 = UniformMethodClass(
 )
 # CC_32 (33 nodes): degree 33, error vs CC_16 (17 nodes, degree 17)
 _CLENSHAW_CURTIS_33 = UniformMethodClass(
+    supports_rescaling=True,  # measured: user guide, ug-error-rescaling
     references=("trefethen2008",),
     degree=33,
     error_exponent=19,

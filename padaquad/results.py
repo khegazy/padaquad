@@ -100,7 +100,7 @@ class IntegrationResult:
 
     ``integral``, ``integral_error``, ``y0``, ``mesh_init`` and
     ``mesh_final`` are on the solver's device; the other tensors are on
-    ``result_device`` (default ``"cpu"``).
+    ``result_device`` (default: the solver's device).
 
     The solver also builds one result per batch of accepted subintervals and
     passes it to ``loss_fxn``. That result covers only the batch: ``integral``

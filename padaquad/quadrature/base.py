@@ -941,9 +941,11 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             move to ``result_device`` after the accept-or-split decision. If
             True, the contributions and error estimates are computed as soon as
             ``evaluation_buffer`` bytes of values of whole subintervals are
-            waiting, and those values move to ``result_device`` right away, so
-            the solver's device holds about one call's values (plus the
-            buffer) instead of the pass's, at a cost in time per call of f.
+            waiting, and those values move to ``result_device`` right away.
+            When ``result_device`` is another device or ``record_evaluations``
+            is False, the solver's device then holds about one call's values
+            (plus the buffer) instead of the pass's, at a cost in time per call
+            of f; otherwise it still holds the pass's recorded values.
             The calls of f, the mesh and the integral are the same either way
             (see :ref:`the user guide <ug-trade-speed-for-memory>`).
         evaluation_buffer : int or None
@@ -4723,8 +4725,6 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         ValueError
             If the batch's tracked variables are not those of earlier batches.
         """
-        if result_device is None:
-            result_device = self.device
         fields = self._record_fields(results)
         fields["mesh_index"] = mesh_index
         if reduced_errors is not None:

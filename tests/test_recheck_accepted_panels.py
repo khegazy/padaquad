@@ -513,7 +513,9 @@ def test_recheck_determinism():
 def _make_record(solver, n_panels=4, result_device=None, order=None):
     """Build a record (via _record_results) with known per-step
     quadratures/errors and integral == sum(quadratures); its rows, one batch
-    each, are recorded in ``order`` (mesh positions; default ascending)."""
+    each, are recorded in ``order`` (mesh positions; default ascending), with
+    their values on ``result_device`` (None: the solver's device)."""
+    result_device = result_device or solver.device
     order = list(range(n_panels)) if order is None else order
     boundaries = torch.linspace(0.0, 1.0, n_panels + 1, dtype=torch.float64)
     t_left, t_right = boundaries[:-1], boundaries[1:]
@@ -620,7 +622,7 @@ def test_remove_all_then_record_does_not_crash(result_device):
         y0=torch.zeros(1, dtype=torch.float64),
     )
     record = solver._record_results(
-        record, chunks, False, fresh, torch.tensor([0]), result_device
+        record, chunks, False, fresh, torch.tensor([0]), result_device or solver.device
     )
     assert torch.cat(chunks["nodes"]).shape[0] == 1
     assert torch.allclose(record["mesh_quadratures"], fresh.mesh_quadratures)

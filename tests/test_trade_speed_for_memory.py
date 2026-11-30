@@ -65,7 +65,11 @@ def _exp30(t, *args):
 
 def _run(method="gk7", sampling="uniform", f=_exp30, device="cpu", **kwargs):
     """Integrate f over [0, 1] (seed 0, take_gradient=False by default); return
-    the result, the state and the number of points f was called on."""
+    the result, the state and the number of points f was called on. On CUDA
+    the result goes to the CPU unless result_device is given, so the values
+    leave the solver's device (the cross-device paths)."""
+    if device == "cuda":
+        kwargs.setdefault("result_device", "cpu")
     options = {"atol": 1e-14, "rtol": 1e-8, "device": device} | {
         k: kwargs.pop(k)
         for k in ("atol", "rtol", "error_norm", "merge_rule")
@@ -325,8 +329,9 @@ def test_value_devices(trade, record, y_device, tracked_device):
 @pytest.mark.parametrize("device", DEVICES)
 def test_result_device_defaults_to_solver_device(device):
     """Without result_device the per-subinterval arrays of the result stay on
-    the solver's device, GPU or CPU."""
-    result, _, _ = _run(f=torch.sin, device=device)
+    the solver's device, GPU or CPU (not through _run, which passes one)."""
+    solver = adaptive_quadrature("uniform", method="gk7", device=device)
+    result, _ = solver.integrate(torch.sin, **BOUNDS, take_gradient=False)
     for field in ("nodes", "h", "y", "mesh_quadratures"):
         assert getattr(result, field).device.type == device, field
 

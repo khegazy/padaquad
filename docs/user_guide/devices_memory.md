@@ -415,7 +415,7 @@ recorded values stay on the GPU.
 | Value | Speed | GPU memory | Host memory |
 |---|---|---|---|
 | `False` (default) | Fastest for cheap integrands: one quadrature calculation per pass. | Holds all integrand values of the pass, once: each call of `f` writes its values into one array for the pass. | Receives the values of accepted subintervals after each pass. |
-| `True` | Can be faster for expensive integrands, because the freed memory can be used for evaluating `f`. Slower for cheap integrands, because each extra quadrature calculation costs time: about 0.2 ms per call of `f` on an A100 without a buffer. | Holds the values of about one call of `f`, or up to `evaluation_buffer` bytes. | Receives the values of every evaluated subinterval right away; values of subintervals that are later split are deleted. The peak is the same as with False. |
+| `True` | Can be faster for expensive integrands, because the freed memory can be used for evaluating `f`. Slower for cheap integrands, because each extra quadrature calculation costs time: about 0.2 ms per call of `f` on an A100 without a buffer. | Holds the values of about one call of `f`, or up to `evaluation_buffer` bytes, when `result_device` is another device or `record_evaluations` is False; otherwise, as with False, the pass's values. | Receives the values of every evaluated subinterval right away; values of subintervals that are later split are deleted. The peak is the same as with False. |
 
 The cost per call was measured with the script below at commit cc77e8b, on 75
 calls of 46 points (gk21): 52 ms against 34 ms by default on an A100, and
@@ -455,8 +455,7 @@ After the last pass, PadaQuad puts the accepted subintervals in the order of
 the mesh, checks the integral, builds the state's mesh and assembles the
 result, all on `result_device`. Below, R is the size of the recorded integrand
 values (one value per subinterval, node and output, plus the tracked
-variables; the tracked variables alone with `record_evaluations=False`), and a
-peak is the most memory the device held during the call
+variables), and a peak is the most memory the device held during the call
 above what it held before. All numbers are float64, on Perlmutter GPU nodes
 (A100 40 GB, PyTorch 2.8).
 

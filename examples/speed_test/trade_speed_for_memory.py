@@ -367,7 +367,7 @@ def run_example(name: str, repeats: int) -> dict[str, Any]:
 DEFAULTS = {
     "trade_speed_for_memory": "False",
     "evaluation_buffer": "None",
-    "result_device": "cpu",
+    "result_device": "None",
     "record_evaluations": "True",
 }
 

@@ -322,6 +322,15 @@ def test_value_devices(trade, record, y_device, tracked_device):
     assert state.mesh.device.type == "cuda"
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_result_device_defaults_to_solver_device(device):
+    """Without result_device the per-subinterval arrays of the result stay on
+    the solver's device, GPU or CPU."""
+    result, _, _ = _run(f=torch.sin, device=device)
+    for field in ("nodes", "h", "y", "mesh_quadratures"):
+        assert getattr(result, field).device.type == device, field
+
+
 @needs_cuda
 @pytest.mark.parametrize("record", [True, False])
 def test_default_holds_a_pass_once(record):
@@ -354,6 +363,7 @@ def test_default_holds_a_pass_once(record):
         max_batch=230,
         max_adaptive_splits=1,
         record_evaluations=record,
+        result_device="cpu",
     )
     torch.cuda.synchronize()
     peak = torch.cuda.max_memory_allocated() - base
@@ -540,8 +550,8 @@ def test_pass_array_out_of_memory_names_the_remedies(monkeypatch):
 @needs_cuda
 def test_device_peak_memory_is_lower():
     """gk21, 4096 outputs, 1000 subintervals of a fixed mesh, calls of 230
-    points: the peak on the GPU is at least 2 times lower with
-    trade_speed_for_memory (the values of the whole pass leave the device, while
+    points, result_device="cpu": the peak on the GPU is at least 2 times lower
+    with trade_speed_for_memory (the values of the whole pass leave the device, while
     the contributions and error estimates of every subinterval stay)."""
     freqs = torch.linspace(1.0, 2.0, 4096, dtype=torch.float64, device="cuda")
 
@@ -563,6 +573,7 @@ def test_device_peak_memory_is_lower():
             max_batch=230,
             max_adaptive_splits=0,
             trade_speed_for_memory=trade,
+            result_device="cpu",
         )
         torch.cuda.synchronize()
         peaks[trade] = torch.cuda.max_memory_allocated() - base

@@ -787,7 +787,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         trade_speed_for_memory: bool = False,
         evaluation_buffer: int | None = None,
         record_evaluations: bool = True,
-        result_device: str | torch.device | None = "cpu",
+        result_device: str | torch.device | None = None,
         build_state_mesh: bool = True,
     ) -> tuple[IntegrationResult, IntegrationState]:
         """
@@ -964,9 +964,9 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             values. The tracked variables ``f`` returns are kept either way,
             as with True; to keep none, return none from ``f``.
         result_device : str, torch.device or None
-            Device of the per-subinterval arrays of the result (default
-            ``"cpu"``); None keeps them on the solver's device. The integral and
-            the state's mesh stay on the solver's device.
+            Device of the per-subinterval arrays of the result; None (default)
+            keeps them on the solver's device. The integral and the state's mesh
+            stay on the solver's device.
         build_state_mesh : bool
             If True (default), build the optimal mesh after the loop and return
             it as ``state.mesh``. If False, skip it, which saves a few
@@ -4663,7 +4663,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         take_gradient: bool,
         results: IntegrationResult,
         mesh_index: torch.Tensor,
-        result_device: str | torch.device | None = None,
+        result_device: str | torch.device,
         reduced_errors: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """
@@ -4702,9 +4702,9 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         mesh_index : torch.Tensor
             Left mesh index of each of them in the current mesh [N], on the
             integration device; recorded under the key ``mesh_index``.
-        result_device : str | torch.device | None
-            Device for the values (``y`` and the tracked variables). None keeps
-            them on the integration device.
+        result_device : str | torch.device
+            Device for the values (``y`` and the tracked variables): the
+            call's resolved ``result_device``.
         reduced_errors : torch.Tensor or None
             The norm family's reduced error and rounding floor of each of them
             [N, 2] (``_reduced_errors``), recorded under the key

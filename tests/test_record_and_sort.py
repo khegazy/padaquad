@@ -58,6 +58,7 @@ def _record(solver, *mesh_indices, take_gradient=False, **kwargs):
             take_gradient,
             _batch(mesh_index, **kwargs),
             torch.tensor(mesh_index),
+            result_device=solver.device,
         )
     return record, chunks
 
@@ -98,7 +99,12 @@ class TestRecordResults:
         results.y = results.y.clone().requires_grad_(True)
         record, chunks = {}, {}
         record = self.solver._record_results(
-            record, chunks, True, results, torch.tensor([0])
+            record,
+            chunks,
+            True,
+            results,
+            torch.tensor([0]),
+            result_device=self.solver.device,
         )
         assert not record["integral"].requires_grad
         assert not record["loss"].requires_grad
@@ -125,7 +131,12 @@ class TestRecordResults:
             batch = _batch(mesh_index)
             batch.tracked_variables = (batch.nodes.clone(), 2 * batch.nodes)
             record = self.solver._record_results(
-                record, chunks, False, batch, torch.tensor(mesh_index)
+                record,
+                chunks,
+                False,
+                batch,
+                torch.tensor(mesh_index),
+                result_device=self.solver.device,
             )
         assert torch.equal(
             torch.cat(chunks["tracked_variables_0"]), torch.cat(chunks["nodes"])
@@ -140,7 +151,14 @@ class TestRecordResults:
         batch = _batch([1])
         batch.tracked_variables = (batch.nodes.clone(),)
         with pytest.raises(ValueError, match="different set of tracked variables"):
-            self.solver._record_results(record, chunks, False, batch, torch.tensor([1]))
+            self.solver._record_results(
+                record,
+                chunks,
+                False,
+                batch,
+                torch.tensor([1]),
+                result_device=self.solver.device,
+            )
 
     def test_a_view_of_a_larger_array_is_copied(self):
         """A chunk that is a view of a larger array (the accepted rows moved to
@@ -151,7 +169,14 @@ class TestRecordResults:
         pass_values = torch.zeros(5, 4, 1, dtype=torch.float64)
         batch.y = pass_values[:2]  # the kept rows of a pass of 5
         whole = batch.nodes
-        self.solver._record_results(record, chunks, False, batch, torch.tensor([1, 2]))
+        self.solver._record_results(
+            record,
+            chunks,
+            False,
+            batch,
+            torch.tensor([1, 2]),
+            result_device=self.solver.device,
+        )
         y_chunk = chunks["y"][-1]
         assert y_chunk.data_ptr() != pass_values.data_ptr()
         assert y_chunk.untyped_storage().nbytes() == y_chunk.nbytes
@@ -300,7 +325,12 @@ class TestSortRecord:
             batch.y = batch.y.clone().requires_grad_()
             leaves.append(batch.y)
             record = self.solver._record_results(
-                record, chunks, False, batch, torch.tensor(mesh_index)
+                record,
+                chunks,
+                False,
+                batch,
+                torch.tensor(mesh_index),
+                result_device=self.solver.device,
             )
         record = self.solver._sort_record(record, chunks, _mesh(3), "cpu")
         weights = torch.arange(1.0, 4.0, dtype=torch.float64).view(3, 1, 1)
@@ -460,7 +490,12 @@ def test_fields_are_copied_one_at_a_time(stage):
         tracked = torch.ones(len(mesh_index), 4, 2**17, dtype=torch.float64).cuda()
         batch.tracked_variables = (tracked, 2 * tracked)
         record = solver._record_results(
-            record, chunks, False, batch, torch.tensor(mesh_index, device="cuda")
+            record,
+            chunks,
+            False,
+            batch,
+            torch.tensor(mesh_index, device="cuda"),
+            result_device=solver.device,
         )
     del batch, tracked  # the record's chunks are the only names of the values
     field = 4 * 4 * 2**17 * 8

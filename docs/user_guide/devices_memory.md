@@ -7,8 +7,8 @@
 solver never changes PyTorch's global default device. `result_device` is where the per-subinterval arrays of the result go (nodes,
 integrand values, contributions, errors), to keep them off the GPU, and, with
 `trade_speed_for_memory=True`, where the integrand values go during the
-integration ({ref}`ug-trade-speed-for-memory`); `None` keeps them on the
-solver's device. The integral, its error estimate and the
+integration ({ref}`ug-trade-speed-for-memory`); `None` (the default) keeps
+them on the solver's device. The integral, its error estimate and the
 state's mesh stay on the solver's device.
 
 The solver computes in the dtype of the bounds or mesh given to `integrate`,
@@ -23,9 +23,8 @@ pass: the calls of `f`, the error control, the mesh update and the record.
 PyTorch can split one operation among several CPU threads, which speeds up a
 large operation and slows down a small one, because starting the threads costs
 time and idle threads keep their cores busy while they wait for work. The
-thread count therefore matters on the CPU, and also with a GPU solver, whose
-record (with the default `result_device="cpu"`) and state's mesh are built on
-the host.
+thread count therefore matters on the CPU, and also with a GPU solver whose
+record (with `result_device="cpu"`) and state's mesh are built on the host.
 
 `torch.get_num_threads()` returns the count. PyTorch's default follows the CPUs
 the process may run on: on the node measured below (64 cores with two hardware
@@ -409,7 +408,9 @@ every call of `f` by default). For expensive integrands, True can be faster,
 because it frees up memory that can be used for evaluation while paying a
 small cost of calculating the quadrature from the integrand evaluations more
 often. It applies only with `take_gradient=False`, and saves GPU memory only
-when `result_device` is another device or `record_evaluations` is False.
+when `result_device` is another device, such as `"cpu"`, or
+`record_evaluations` is False: with the default `result_device=None` the
+recorded values stay on the GPU.
 
 | Value | Speed | GPU memory | Host memory |
 |---|---|---|---|
@@ -444,8 +445,8 @@ device. It works independently of the other options.
 
 | Value | Speed | GPU memory | Host memory |
 |---|---|---|---|
-| `"cpu"` (default) | Copying values to the host takes time that grows with their size; for integrands with many outputs it is most of the run time. | Holds only the values waiting for their quadrature calculation, and, until the end of the call, the small per-subinterval results of the accepted subintervals: nodes, widths, contributions, error estimates and error ratios (with `gk21` in float64, about 200 bytes per subinterval for one output). | Holds the values of every accepted subinterval. |
-| `None` | Fastest, since nothing is copied. `None` means the solver device. | Holds the values of every accepted subinterval until the end, which gives the highest peak. | Nothing. |
+| `None` (default) | Fastest, since nothing is copied. `None` means the solver device. | Holds the values of every accepted subinterval until the end, which gives the highest peak. | Nothing. |
+| `"cpu"` | Copying values to the host takes time that grows with their size; for integrands with many outputs it is most of the run time. | Holds only the values waiting for their quadrature calculation, and, until the end of the call, the small per-subinterval results of the accepted subintervals: nodes, widths, contributions, error estimates and error ratios (with `gk21` in float64, about 200 bytes per subinterval for one output). | Holds the values of every accepted subinterval. |
 
 (ug-end-of-call-memory)=
 #### Memory at the end of a call
@@ -454,7 +455,8 @@ After the last pass, PadaQuad puts the accepted subintervals in the order of
 the mesh, checks the integral, builds the state's mesh and assembles the
 result, all on `result_device`. Below, R is the size of the recorded integrand
 values (one value per subinterval, node and output, plus the tracked
-variables), and a peak is the most memory the device held during the call
+variables; the tracked variables alone with `record_evaluations=False`), and a
+peak is the most memory the device held during the call
 above what it held before. All numbers are float64, on Perlmutter GPU nodes
 (A100 40 GB, PyTorch 2.8).
 
@@ -480,8 +482,9 @@ on a second A100, exact allocator numbers; on the host the same steps run):
   3.0 R for `adaptive_heun` (2 nodes; 13 to 511 MiB). For `bosh3` with
   `error_norm="failure_fraction"` it was 3.1 R (845 MiB), in cumulative mode
   2.5 R (142 MiB). `build_state_mesh=False` skips this.
-- **`record_evaluations=False`**: no values are kept; the peak is 0.1 R for
-  `gk21` and 0.5 R for `bosh3` of the values that were not kept.
+- **`record_evaluations=False`**: no integrand values are kept (the tracked
+  variables are, if `f` returns any); the peak is 0.1 R for `gk21` and 0.5 R
+  for `bosh3` of the values that were not kept.
 - **One output** (D = 1): the nodes, widths and error ratios are as large as
   the values; the peak was 1,170 bytes per subinterval for `gk21`, 354 for
   `bosh3` and 258 for `adaptive_heun` (about 2,000 subintervals).
@@ -495,7 +498,7 @@ into it are freed one by one. Records of 6 to 35 MiB gave 1.2 to 3.1 R,
 varying between repeats of the same call.
 
 **The record on the solver's device** (`result_device` equal to the solver's
-device, for example a CPU solver with the default `result_device="cpu"`): the
+device, as with the default `result_device=None`): the
 values are copied when `result.y` is assembled, also for one pass of a
 Gauss-Kronrod method, since there they may be the very tensor `f` returned.
 The peak then includes the integration's own arrays: on the solver's A100,
@@ -513,12 +516,13 @@ on the solver device without it; its other tensors stay on the solver device.
 Whether integrand values are kept after their quadrature is calculated. The
 quadrature alone decides which subintervals are accepted or split, so the
 values are needed only if you use them (`result.y`) or to build the best mesh
-for a later call.
+for a later call. The tracked variables `f` returns ({ref}`ug-tracked-variables`)
+are kept either way; to keep none, return none.
 
 | Value | Speed | GPU memory | Host memory |
 |---|---|---|---|
 | `True` (default) | Values are copied to `result_device`, which takes time when it is the host. | Set by the other options. | Holds the values of every accepted subinterval when `result_device="cpu"`. |
-| `False` | Fastest with `result_device="cpu"`, since nothing is copied. `result.y` and `result.tracked_variables` are `None`. | Values are deleted right after their quadrature is calculated. With `trade_speed_for_memory=True` this lowers the peak even when `result_device=None`. | Holds no values. |
+| `False` | Fastest with `result_device="cpu"`, since no values are copied, only the tracked variables, if any. `result.y` is `None`; `result.tracked_variables` is kept. | Values are deleted right after their quadrature is calculated. With `trade_speed_for_memory=True` this lowers the peak even when `result_device=None`. | Holds no values, only the tracked variables. |
 
 With False, the mesh returned for a later call is built with
 `merge_rule="power_law"`, because the default `"predicted"` merge rule needs
@@ -583,7 +587,9 @@ those outputs is the gradient of the integral when the bounds do not depend on
 the parameters; a bound b that does adds f(b) times the derivative of b (minus
 the same at the lower bound), one call of `f`. `error_norm` chooses which
 outputs decide a split ({ref}`ug-error-norm`), so the mesh can be refined for
-the gradient's accuracy. {doc}`../auto_examples/gradient_as_output` shows both;
+the gradient's accuracy. With `record_evaluations=False` the gradient outputs
+are integrated and dropped, while tracked variables, such as an energy at each
+node, are kept. {doc}`../auto_examples/gradient_as_output` shows both;
 {ref}`ug-autodiff` describes the other ways to differentiate an integral.
 
 ### Measurements

@@ -11,8 +11,9 @@ step_idxs, method_output)``:
     waiting subintervals, in ``max_batch``-sized calls of ``f`` that may end
     inside a subinterval. The values of whole subintervals wait until they
     reach ``buffer_bytes`` (``math.inf``: the whole pass; 0: after every call),
-    are then integrated and sent to ``values_device`` (the solver's device, or
-    ``result_device`` with ``trade_speed_for_memory``; None drops them).
+    are then integrated and sent to ``record_device`` (the solver's device, or
+    ``result_device`` with ``trade_speed_for_memory``); without
+    ``record_evaluations`` the values are dropped, the tracked variables kept.
 
 ``method_output`` must equal ``_calculate_integral`` on the returned nodes and
 values bit for bit, however the calls were cut (``_assert_integrated``).
@@ -258,8 +259,8 @@ class TestFullNodes:
 class TestSplitNodes:
     """Direct calls to ``_evaluate_f_on_split_nodes``.
 
-    Signature: ``(f, f_args, mesh, step_idxs, max_batch, values_device,
-    buffer_bytes)``.
+    Signature: ``(f, f_args, mesh, step_idxs, max_batch, record_device,
+    record_evaluations, buffer_bytes)``.
     One call evaluates every panel in ``step_idxs`` (chunking ``f`` into
     ``max_batch``-sized calls only for memory) and integrates them.
     """
@@ -285,7 +286,8 @@ class TestSplitNodes:
                 (),
                 mesh,
                 step_idxs,
-                values_device=CPU,
+                record_device=CPU,
+                record_evaluations=True,
                 buffer_bytes=0,
                 max_batch=0,
             )
@@ -315,7 +317,8 @@ class TestSplitNodes:
                 (),
                 mesh,
                 step_idxs,
-                values_device=CPU,
+                record_device=CPU,
+                record_evaluations=True,
                 buffer_bytes=0,
                 max_batch=max_batch,
             )
@@ -354,7 +357,8 @@ class TestSplitNodes:
             (),
             mesh,
             step_idxs,
-            values_device=CPU,
+            record_device=CPU,
+            record_evaluations=True,
             buffer_bytes=0,
             max_batch=n_panels * C,
         )
@@ -399,7 +403,8 @@ class TestSplitNodes:
             (),
             mesh,
             step_idxs,
-            values_device=CPU,
+            record_device=CPU,
+            record_evaluations=True,
             buffer_bytes=0,
             max_batch=max_batch,
         )
@@ -443,7 +448,8 @@ class TestSplitNodes:
             (),
             mesh,
             step_idxs,
-            values_device=CPU,
+            record_device=CPU,
+            record_evaluations=True,
             buffer_bytes=0,
             max_batch=max_batch,
         )
@@ -485,7 +491,8 @@ class TestSplitNodes:
             (),
             mesh,
             step_idxs,
-            values_device=CPU,
+            record_device=CPU,
+            record_evaluations=True,
             buffer_bytes=0,
             max_batch=max_batch,
         )
@@ -528,7 +535,8 @@ class TestSplitNodes:
             (),
             mesh,
             step_idxs,
-            values_device=CPU,
+            record_device=CPU,
+            record_evaluations=True,
             buffer_bytes=0,
             max_batch=2 * C + 1,
         )
@@ -571,7 +579,8 @@ class TestSplitNodes:
             (),
             mesh,
             step_idxs,
-            values_device=CPU,
+            record_device=CPU,
+            record_evaluations=True,
             buffer_bytes=0,
             max_batch=C + 1,
         )
@@ -609,7 +618,8 @@ class TestSplitNodes:
                 (),
                 mesh,
                 step_idxs,
-                values_device=CPU,
+                record_device=CPU,
+                record_evaluations=True,
                 buffer_bytes=0,
                 max_batch=C,
             )
@@ -639,7 +649,8 @@ class TestSplitNodes:
                 (),
                 mesh,
                 step_idxs,
-                values_device=CPU,
+                record_device=CPU,
+                record_evaluations=True,
                 buffer_bytes=0,
                 max_batch=max_batch,
             )
@@ -684,7 +695,7 @@ class TestIntegration:
             def inner(*args, **kwargs):
                 calls[kind] += 1
                 if kind == "split":
-                    devices.append(args[-2])
+                    devices.append(args[-3])
                 return (
                     torch.zeros(1, C, 1),
                     torch.zeros(1, C, 1),
@@ -703,7 +714,8 @@ class TestIntegration:
             "f_args": (),
             "mesh": mesh,
             "step_idxs": torch.nonzero(mesh_trackers).flatten(),
-            "values_device": CPU,
+            "record_device": CPU,
+            "record_evaluations": True,
             "buffer_bytes": 0,
         }
         solver._batch = 10 * C
@@ -749,6 +761,7 @@ class TestIntegration:
                     torch.nonzero(mesh_trackers).flatten(),
                     take_gradient,
                     CPU,
+                    True,
                     0,
                 )
             )
@@ -795,6 +808,7 @@ class TestIntegration:
                     torch.nonzero(mesh_trackers).flatten(),
                     take_gradient,
                     CPU,
+                    True,
                     0,
                 )
                 nodes_acc.append(ni)

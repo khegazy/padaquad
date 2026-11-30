@@ -954,15 +954,15 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             of f. A larger buffer costs that much device memory and saves time
             per call of f.
         record_evaluations : bool
-            If True (default), the result holds the integrand values and
-            tracked variables at every node. If False, they are dropped as soon
-            as their subintervals' contributions and error estimates are
-            computed, so they are never moved or kept: ``y`` and
-            ``tracked_variables`` are None in the result and in the per-batch
+            If True (default), the result holds the integrand values at every
+            node. If False, they are dropped as soon as their subintervals'
+            contributions and error estimates are computed, so they are never
+            moved or kept: ``y`` is None in the result and in the per-batch
             results ``loss_fxn`` receives, the nodes stay on the solver's
             device until the end, and the state's mesh is built with
             ``merge_rule="power_law"``, because ``"predicted"`` reads the
-            values.
+            values. The tracked variables ``f`` returns are kept either way,
+            as with True; to keep none, return none from ``f``.
         result_device : str, torch.device or None
             Device of the per-subinterval arrays of the result (default
             ``"cpu"``); None keeps them on the solver's device. The integral and
@@ -1053,14 +1053,15 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         result_device = _resolve_device(
             result_device or self.device, self.device.index or 0
         )
-        # Where a pass's integrand values and tracked variables go once their
-        # subintervals are integrated (_evaluate_f_on_split_nodes): to
-        # result_device right away with trade_speed_for_memory, else they stay
-        # on the solver's device until the accept-or-split decision, after
-        # which the record moves the accepted ones; None drops them.
-        values_device: torch.device | None = None
-        if record_evaluations:
-            values_device = result_device if trade_speed_for_memory else self.device
+        # The device of the integrand values and tracked variables an
+        # evaluation of a pass returns, and of those in every result loss_fxn
+        # receives: result_device with trade_speed_for_memory (they move as
+        # soon as their subintervals are integrated), else the solver's
+        # device, where they wait for the accept-or-split decision before
+        # _record_results moves the accepted ones to result_device. It does
+        # not decide what is recorded: record_evaluations decides whether the
+        # values are, and the tracked variables always are.
+        record_device = result_device if trade_speed_for_memory else self.device
         # Bytes of values of whole subintervals that wait on the solver's
         # device before they are integrated: the whole pass without
         # trade_speed_for_memory, else the buffer (0: after every call of f).
@@ -1339,7 +1340,8 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                 mesh_eval,
                 waiting,
                 take_gradient,
-                values_device,
+                record_device,
+                record_evaluations,
                 buffer_bytes,
             )
             batch_size = len(nodes) * self.C
@@ -1530,7 +1532,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                     loss_fxn,
                     mesh_init,
                     mesh_final,
-                    values_device,
+                    record_device,
                 )
 
             # --- Step 6: Record accepted results and handle gradients ---
@@ -1680,7 +1682,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                         loss_fxn,
                         mesh_init,
                         mesh_final,
-                        values_device,
+                        record_device,
                     )
 
         if failed_batch is not None:
@@ -1713,8 +1715,11 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             )
 
         # === Post-convergence: sort results and optimize the mesh ===
-        # The fields of chunks go to the result's device, where
-        # _get_optimal_mesh also reads y (when build_state_mesh).
+        # The nodes, widths and error ratios go to the result's device with
+        # recorded values, where _get_optimal_mesh also reads y (when
+        # build_state_mesh); without them they stay on the integration device,
+        # where the state's mesh is then built. The values and tracked
+        # variables are already on result_device (_record_results).
         record = self._sort_record(
             record, chunks, mesh, result_device if record_evaluations else self.device
         )
@@ -1782,9 +1787,9 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         # Prune over-resolved steps and refine under-resolved ones. The merge
         # prediction applies the method's weights, so it must run with the
         # method's tables and device-bound allocations co-located with its
-        # inputs. It runs where the recorded nodes and values are
-        # (result_device, or the integration device with
-        # record_evaluations=False), with the method converted there for the
+        # inputs. It runs where the recorded nodes are (result_device with
+        # recorded values, else the integration device; the tracked variables
+        # play no part), with the method converted there for the
         # duration rather than copying the values back. The fields that stay
         # on the integration device (mesh_quadratures and mesh_quadrature_errors,
         # see _RECORD_LOOP_KEYS, and the integral) are copied there by
@@ -2582,7 +2587,8 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         mesh: torch.Tensor,
         step_idxs: torch.Tensor,
         take_gradient: bool,
-        values_device: torch.device | None,
+        record_device: torch.device,
+        record_evaluations: bool,
         buffer_bytes: float,
     ) -> tuple[
         torch.Tensor,
@@ -2613,10 +2619,12 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             evaluation, ascending, on the solver's device. Shape: [K], K >= 1.
         take_gradient : bool
             If True, evaluate whole subintervals with one call of ``f`` per batch.
-        values_device : torch.device or None
+        record_device : torch.device
             The device the integrand values and tracked variables are returned
-            on (with ``take_gradient`` True, always the solver's device); None
-            drops them (``record_evaluations=False``).
+            on (with ``take_gradient`` True, always the solver's device).
+        record_evaluations : bool
+            If False, the integrand values are dropped once integrated and
+            returned as None; the tracked variables are returned either way.
         buffer_bytes : float
             With ``take_gradient`` False, see ``_evaluate_f_on_split_nodes``.
 
@@ -2628,8 +2636,8 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             the N evaluated subintervals, their detached tracked variables (each
             [N, C, ...]) or None, the indices of their left mesh points [N],
             ascending, and their integral, error estimate, contributions and
-            widths (``MethodOutput``, on the solver's device). ``f_evals`` and
-            ``tracked`` are None when ``values_device`` is None.
+            widths (``MethodOutput``, on the solver's device). ``f_evals`` is
+            None when ``record_evaluations`` is False.
         """
         # The size of the next call of f: this call's batch size, or 10 times
         # it while it has not converged (_batch_for).
@@ -2644,11 +2652,17 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                     f, f_args, mesh, step_idxs, max_batch // self.C
                 )
             )
-            if values_device is None:
-                return nodes, None, None, step_idxs, method_output
-            return nodes, f_evals, tracked, step_idxs, method_output
+            kept = f_evals if record_evaluations else None
+            return nodes, kept, tracked, step_idxs, method_output
         return self._evaluate_f_on_split_nodes(
-            f, f_args, mesh, step_idxs, max_batch, values_device, buffer_bytes
+            f,
+            f_args,
+            mesh,
+            step_idxs,
+            max_batch,
+            record_device,
+            record_evaluations,
+            buffer_bytes,
         )
 
     def _evaluate_f_on_full_nodes(
@@ -2857,7 +2871,8 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         mesh: torch.Tensor,
         step_idxs: torch.Tensor,
         max_batch: int,
-        values_device: torch.device | None,
+        record_device: torch.device,
+        record_evaluations: bool,
         buffer_bytes: float,
     ) -> tuple[
         torch.Tensor,
@@ -2875,14 +2890,16 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         solver's device until they reach ``buffer_bytes`` (or the last call
         ends); then their contributions, error estimates and widths are
         computed (``_calculate_integral``, on the solver's device), and their
-        values and tracked variables go to ``values_device``. Each
+        tracked variables, and their values with ``record_evaluations``, go to
+        ``record_device``. Each
         subinterval's numbers depend only on its own nodes and values, so they
         are the same, bit for bit, whatever the buffer; the pass's integral is
         their sum.
 
         When the values stay on the solver's device for the whole pass (when
-        ``values_device`` is that device, or is None with ``buffer_bytes``
-        infinite) and f's output does not require grad, the values are written, as each call returns, into one
+        ``record_device`` is that device and the values are recorded or
+        ``buffer_bytes`` is infinite) and f's output does not require grad, the
+        values and tracked variables are written, as each call returns, into one
         array for the whole pass (its size is known before the first call:
         no subinterval is split during a pass), and the waiting values are
         integrated from its rows. The device then holds one copy of the
@@ -2903,12 +2920,14 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             evaluation, ascending. Shape: [K].
         max_batch : int
             Largest number of nodes per call of ``f``, at least 1.
-        values_device : torch.device or None
+        record_device : torch.device
             Device of the returned integrand values and tracked variables: the
             solver's device (``trade_speed_for_memory=False``), or
             ``result_device`` (True), so the solver's device holds about one
-            call's values plus the buffer instead of the whole pass's. None
-            drops them once integrated (``record_evaluations=False``).
+            call's values plus the buffer instead of the whole pass's.
+        record_evaluations : bool
+            If False, the integrand values are dropped once integrated and
+            returned as None; the tracked variables are returned either way.
         buffer_bytes : float
             Bytes of values of whole subintervals that wait before they are
             integrated: ``math.inf`` integrates the whole pass at once, after
@@ -2921,8 +2940,9 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             ``(nodes, f_evals, tracked, step_idxs, method_output)``: the nodes
             [K, C, T] of the K subintervals, on the solver's device; their
             integrand values [K, C, D] and detached tracked variables (each
-            [K, C, ...]) or None, on ``values_device`` (both None when it is
-            None); ``step_idxs``; and their integral, error estimate,
+            [K, C, ...]) or None, on ``record_device`` (the values None
+            without ``record_evaluations``); ``step_idxs``; and their integral,
+            error estimate,
             contributions and widths (``MethodOutput``, on the solver's
             device).
 
@@ -2939,7 +2959,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
 
         # Per integration of waiting values: the contributions and error
         # estimates of their subintervals (solver's device). The values and
-        # tracked variables go into arrays for the whole pass on values_device
+        # tracked variables go into arrays for the whole pass on record_device
         # (f_evals, tracked_out): written as each call returns when in_place,
         # else at each integration, unless the first integration covers the
         # whole pass, whose values are then kept as they are (no copy on the
@@ -2993,14 +3013,17 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                     )
                     if in_place is None:
                         # When the pass's values stay on the solver's device
-                        # anyway: kept there (values_device), or integrated
-                        # once per pass and dropped (no buffer, no record).
-                        # An output that requires grad keeps the list: writing
-                        # it into an array the integration reads would put
-                        # every call in one autograd graph of in-place writes.
-                        in_place = not whole.requires_grad and (
-                            values_device == self.device
-                            or (values_device is None and buffer_bytes == math.inf)
+                        # anyway: recorded there (record_device), or
+                        # integrated once per pass and dropped (no buffer, no
+                        # record). The tracked variables then also stay on the
+                        # solver's device, their record_device. An output
+                        # that requires grad keeps the list: writing it into an
+                        # array the integration reads would put every call in
+                        # one autograd graph of in-place writes.
+                        in_place = (
+                            not whole.requires_grad
+                            and record_device == self.device
+                            and (record_evaluations or buffer_bytes == math.inf)
                         )
                     if in_place and f_evals is None and n_whole == len(step_idxs):
                         # One call covers the pass: its values are the pass's
@@ -3093,23 +3116,28 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             )
             quadrature_parts.append(out.mesh_quadratures)
             error_parts.append(out.mesh_quadrature_errors)
+            # The tracked variables, and the values when recorded, go to
+            # record_device: as they are when one integration covers the pass,
+            # else written into an array for the pass there.
             if in_place:
-                pass  # already in f_evals
-            elif values_device is not None and n_block == len(step_idxs):
-                f_evals = block.to(values_device)
+                pass  # already in f_evals and tracked_out
+            elif n_block == len(step_idxs):
+                if record_evaluations:
+                    f_evals = block.to(record_device)
                 if block_tracked is not None:
-                    tracked_out = tuple(tv.to(values_device) for tv in block_tracked)
-            elif values_device is not None:
-                if f_evals is None:
-                    f_evals = block.new_empty(
-                        (len(step_idxs), *block.shape[1:]), device=values_device
-                    )
-                f_evals[n_done : n_done + n_block] = block
+                    tracked_out = tuple(tv.to(record_device) for tv in block_tracked)
+            else:
+                if record_evaluations:
+                    if f_evals is None:
+                        f_evals = block.new_empty(
+                            (len(step_idxs), *block.shape[1:]), device=record_device
+                        )
+                    f_evals[n_done : n_done + n_block] = block
                 if block_tracked is not None:
                     if tracked_out is None:
                         tracked_out = tuple(
                             tv.new_empty(
-                                (len(step_idxs), *tv.shape[1:]), device=values_device
+                                (len(step_idxs), *tv.shape[1:]), device=record_device
                             )
                             for tv in block_tracked
                         )
@@ -3132,8 +3160,8 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             mesh_quadrature_errors=mesh_quadrature_errors,
             h=mesh_right - mesh_left,
         )
-        if values_device is None:
-            f_evals, tracked_out = None, None  # the in_place arrays are dropped
+        if not record_evaluations:
+            f_evals = None  # the in_place array of the values is dropped
         return nodes, f_evals, tracked_out, step_idxs, method_output
 
     #: log2 of a pair's width ratio is rounded to a multiple of 2**-48 before
@@ -4513,6 +4541,22 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
     #: every record value is a per-step tensor or a scalar accumulator.
     _TRACKED_KEY_PREFIX = "tracked_variables_"
 
+    def _is_value_key(self, key: str) -> bool:
+        """
+        Whether a record key holds integrand values or a tracked variable.
+
+        Parameters
+        ----------
+        key : str
+            A record key.
+
+        Returns
+        -------
+        bool
+            True for ``"y"`` and the tracked variables' keys.
+        """
+        return key == "y" or key.startswith(self._TRACKED_KEY_PREFIX)
+
     def _record_fields(self, results: IntegrationResult) -> dict[str, torch.Tensor]:
         """
         Map a batch result to the record's keys.
@@ -4704,7 +4748,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                     torch.cat([record[key], value]) if key in record else value
                 )
             else:
-                if key == "y" or key.startswith(self._TRACKED_KEY_PREFIX):
+                if self._is_value_key(key):
                     value = value.to(result_device)
                 if value.untyped_storage().nbytes() > value.nbytes:
                     value = value.clone()
@@ -4729,7 +4773,9 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         order (always, when every subinterval was recorded in one batch) is
         kept as it is, since writing it would copy it, the values included.
         The sums are not reordered. The loop's fields stay on the integration
-        device; the fields of ``chunks`` end on ``device``.
+        device; the values and tracked variables stay on the device
+        ``_record_results`` put them on (``result_device``); the other fields
+        of ``chunks`` end on ``device``.
 
         With ``runtime_checks``, it checks in one read of the device that the
         mesh indices are 0 to N - 1 (N the number of subintervals of
@@ -4753,7 +4799,8 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         mesh : torch.Tensor
             The final mesh [N + 1, T], on the integration device.
         device : str | torch.device
-            Device of the fields of ``chunks`` in the returned record.
+            Device of the fields of ``chunks`` other than the values and
+            tracked variables in the returned record.
 
         Returns
         -------
@@ -4803,7 +4850,10 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                     n = len(parts[0])
                     out[at[start : start + n]] = parts.pop(0)
                     start += n
-            record[key] = out.to(device) if key in chunks else out
+            # The values and tracked variables are already where
+            # _record_results put them (result_device).
+            moved = key in chunks and not self._is_value_key(key)
+            record[key] = out.to(device) if moved else out
         return record
 
     def _remove_failed_record_panels(
@@ -4814,7 +4864,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         loss_fxn: Callable[[IntegrationResult], torch.Tensor],
         mesh_init: torch.Tensor,
         mesh_final: torch.Tensor,
-        values_device: torch.device | None,
+        record_device: torch.device,
     ) -> dict[str, torch.Tensor]:
         """
         Remove from the record the subintervals that failed the re-check.
@@ -4850,12 +4900,11 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             Lower integration bound, for the removed subintervals' result.
         mesh_final : torch.Tensor
             Upper integration bound, for the removed subintervals' result.
-        values_device : torch.device or None
-            Device of the removed subintervals' integrand values and tracked
-            variables in their result: the solver's device, or
-            ``result_device`` with ``trade_speed_for_memory``, as in the
-            per-batch result ``loss_fxn`` receives (None: the record holds no
-            values).
+        record_device : torch.device
+            Device of the removed subintervals' integrand values (when
+            recorded) and tracked variables in their result: the solver's
+            device, or ``result_device`` with ``trade_speed_for_memory``, as in
+            the per-batch result ``loss_fxn`` receives.
 
         Returns
         -------
@@ -4881,15 +4930,15 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         removed_quad_sum = gone["mesh_quadratures"].sum(0)
         removed_err_sum = gone["mesh_quadrature_errors"].sum(0)
         # The result loss_fxn receives has the values (y, tracked variables)
-        # on values_device and the rest on the integration device.
+        # on record_device and the rest on the integration device.
         removed_result = IntegrationResult(
             integral=removed_quad_sum,
             integral_error=removed_err_sum,
             nodes=gone["nodes"],
             h=gone["h"],
-            y=gone["y"].to(values_device) if "y" in gone else None,
+            y=gone["y"].to(record_device) if "y" in gone else None,
             tracked_variables=tuple(
-                value.to(values_device)
+                value.to(record_device)
                 for key, value in gone.items()
                 if key.startswith(self._TRACKED_KEY_PREFIX)
             )

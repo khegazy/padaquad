@@ -111,8 +111,8 @@ class IntegrationResult:
     Its tensors are on the solver's device, except ``y`` and
     ``tracked_variables`` with ``integrate(trade_speed_for_memory=True)``,
     which are on ``result_device`` (see :ref:`ug-trade-speed-for-memory`).
-    With ``integrate(record_evaluations=False)``, ``y`` and
-    ``tracked_variables`` are ``None`` in both results.
+    With ``integrate(record_evaluations=False)``, ``y`` is ``None`` in both
+    results, and ``tracked_variables`` is as with True.
 
     Attributes
     ----------
@@ -138,7 +138,8 @@ class IntegrationResult:
         ``integrate(record_evaluations=False)``.
     tracked_variables : tuple of torch.Tensor or None
         Extra values the integrand returned beside its values, at ``nodes``
-        and not integrated; ``None`` if it returned none. Each tensor is
+        and not integrated; ``None`` if it returned none. Kept with
+        ``integrate(record_evaluations=False)`` too. Each tensor is
         detached, with shape ``[P, ...]``. See :ref:`ug-tracked-variables`.
     mesh_quadratures : torch.Tensor
         Each subinterval's contribution to the integral,

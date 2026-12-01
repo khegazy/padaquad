@@ -1173,8 +1173,9 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
                 "trade_speed_for_memory=True with result_device on the solver's "
                 "device (%s) and record_evaluations=True: the recorded values "
                 "stay on that device, so it saves no memory there and costs time "
-                "per call of f. Pass result_device='cpu' (or another device) to "
-                "move them, or record_evaluations=False to drop them. See %s",
+                "per call of f. Pass another result_device (such as 'cpu' for a "
+                "GPU solver) to move them, or record_evaluations=False to drop "
+                "them. See %s",
                 self.device,
                 guide,
             )
@@ -4707,8 +4708,9 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         ``error_ratios`` and the tracked variables) is appended to its list in
         ``chunks``, one tensor per batch, so the record's values are never
         copied during the loop. The values (``y`` and the tracked variables)
-        are moved to ``result_device``, so they do not accumulate on the GPU;
-        the other fields, which are small, wait on the integration device and
+        are moved to ``result_device`` (so a GPU solver's values do not
+        accumulate on the GPU when it is another device); the other fields,
+        which are small, wait on the integration device and
         ``_sort_record`` moves them once, after the loop. A chunk that is
         a view of a larger array, such as the accepted rows moved to the front
         of a pass's values (``_keep_rows``), is copied, so the rest of that

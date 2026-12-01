@@ -414,8 +414,8 @@ recorded values stay on the GPU.
 
 | Value | Speed | GPU memory | Host memory |
 |---|---|---|---|
-| `False` (default) | Fastest for cheap integrands: one quadrature calculation per pass. | Holds all integrand values of the pass, once: each call of `f` writes its values into one array for the pass. | Receives the values of accepted subintervals after each pass. |
-| `True` | Can be faster for expensive integrands, because the freed memory can be used for evaluating `f`. Slower for cheap integrands, because each extra quadrature calculation costs time: about 0.2 ms per call of `f` on an A100 without a buffer. | Holds the values of about one call of `f`, or up to `evaluation_buffer` bytes, when `result_device` is another device or `record_evaluations` is False; otherwise, as with False, the pass's values. | Receives the values of every evaluated subinterval right away; values of subintervals that are later split are deleted. The peak is the same as with False. |
+| `False` (default) | Fastest for cheap integrands: one quadrature calculation per pass. | Holds all integrand values of the pass, once: each call of `f` writes its values into one array for the pass. | With `result_device="cpu"`, receives the values of accepted subintervals after each pass. |
+| `True` | Can be faster for expensive integrands, because the freed memory can be used for evaluating `f`. Slower for cheap integrands, because each extra quadrature calculation costs time: about 0.2 ms per call of `f` on an A100 without a buffer. | Holds the values of about one call of `f`, or up to `evaluation_buffer` bytes, when `result_device` is another device or `record_evaluations` is False; otherwise, as with False, the pass's values. | With `result_device="cpu"`, receives the values of every evaluated subinterval right away; values of subintervals that are later split are deleted. The peak is the same as with False. |
 
 The cost per call was measured with the script below at commit cc77e8b, on 75
 calls of 46 points (gk21): 52 ms against 34 ms by default on an A100, and

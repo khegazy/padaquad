@@ -84,7 +84,9 @@ batch holds at least one subinterval with `take_gradient=True`): free memory on
 the device or choose a method with fewer points per subinterval. Else
 pass a smaller `max_batch`, use `take_gradient=True` (which does not keep the
 whole graph), or, with `take_gradient=False` and an integrand with many outputs,
-set `trade_speed_for_memory=True` or `record_evaluations=False`
+keep the integrand values off the GPU: pass `result_device="cpu"` (by default
+the record stays on the solver's device), with `trade_speed_for_memory=True` to
+move each call's values right away, or `record_evaluations=False` to drop them
 ({ref}`ug-trade-speed-for-memory`).
 
 ## A call is slower than expected, or its time varies

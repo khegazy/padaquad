@@ -41,7 +41,7 @@ dependencies = ["numpy", "torch>=2.4", "scipy", "psutil"]
 dev = [
   "pytest>=7.4.0",
   "pytest-cov>=3.10.0",
-  "mypy~=2.1.0",
+  "mypy>=2.1,<2.5",
   "pre-commit",
   "ruff>=0.4.0",
   "typos",

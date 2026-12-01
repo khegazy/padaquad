@@ -162,9 +162,9 @@ def make_uniform_solver(
     """Create a parallel uniform-sampling RK solver.
 
     Runs on the auto-detected default device (CUDA when present, else CPU; see
-    ``DEVICE`` / ``PADAQUAD_TEST_DEVICE``). Results are offloaded to CPU by the
-    solver (``result_device="cpu"``), so accuracy comparisons stay device-safe.
-    Pass ``device=`` to override (e.g. ``device="cpu"`` to pin a test that is not
+    ``DEVICE`` / ``PADAQUAD_TEST_DEVICE``). Results stay on the solver's device
+    (the default ``result_device=None``), so compare them on one device (for
+    example with ``.cpu()``). Pass ``device=`` to override (e.g. ``device="cpu"`` to pin a test that is not
     GPU-deterministic).
 
     ``max_batch`` defaults to the cached benchmark value (``cached_max_batch``)

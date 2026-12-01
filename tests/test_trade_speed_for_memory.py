@@ -641,6 +641,13 @@ WARNINGS = {
         "gradient_as_output",
     ),
     "no_record": ({"record_evaluations": False}, torch.sin, "merge_rule='power_law'"),
+    # The recorded values stay on the solver's device (the default
+    # result_device=None), so trading speed saves no memory there.
+    "trade_same_device": (
+        {"trade_speed_for_memory": True, "evaluation_buffer": 10**6},
+        torch.sin,
+        "saves no memory",
+    ),
 }
 
 
@@ -662,21 +669,41 @@ def test_warning_on_first_call_only(name, caplog):
     "options",
     [
         {},
-        # The values stay on the solver's device: no warning (the author's choice).
+        # The values are not recorded, so they are dropped early (no state's
+        # mesh is built, so its merge rule does not matter).
         {
             "trade_speed_for_memory": True,
             "evaluation_buffer": 10**6,
-            "result_device": None,
+            "record_evaluations": False,
+            "build_state_mesh": False,
         },
         # No state's mesh is built, so its merge rule does not matter.
         {"record_evaluations": False, "build_state_mesh": False},
     ],
-    ids=["default", "trade_same_device", "no_record_no_state_mesh"],
+    ids=["default", "trade_no_record", "no_record_no_state_mesh"],
 )
 def test_no_warning(options, caplog):
     solver = adaptive_quadrature("uniform", method="gk21", device="cpu")
     with caplog.at_level(logging.WARNING, logger="padaquad.quadrature.base"):
         solver.integrate(torch.sin, **BOUNDS, take_gradient=False, **options)
+    assert not caplog.records
+
+
+@needs_cuda
+def test_no_warning_trade_to_another_device(caplog):
+    """trade_speed_for_memory moves the recorded values off the GPU: no
+    warning."""
+    solver = adaptive_quadrature("uniform", method="gk21", device="cuda")
+    bounds = {k: v.cuda() for k, v in BOUNDS.items()}
+    with caplog.at_level(logging.WARNING, logger="padaquad.quadrature.base"):
+        solver.integrate(
+            torch.sin,
+            **bounds,
+            take_gradient=False,
+            trade_speed_for_memory=True,
+            evaluation_buffer=10**6,
+            result_device="cpu",
+        )
     assert not caplog.records
 
 

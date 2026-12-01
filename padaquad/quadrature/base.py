@@ -1165,6 +1165,21 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
             )
         if (
             state is None
+            and trade_speed_for_memory
+            and record_evaluations
+            and record_device == self.device
+        ):
+            logger.warning(
+                "trade_speed_for_memory=True with result_device on the solver's "
+                "device (%s) and record_evaluations=True: the recorded values "
+                "stay on that device, so it saves no memory there and costs time "
+                "per call of f. Pass result_device='cpu' (or another device) to "
+                "move them, or record_evaluations=False to drop them. See %s",
+                self.device,
+                guide,
+            )
+        if (
+            state is None
             and build_state_mesh
             and not record_evaluations
             and self.merge_rule == "predicted"

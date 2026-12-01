@@ -476,6 +476,9 @@ def make_solver(
                 device=device,
                 max_batch=max_batch,
                 take_gradient=False,
+                # The published results were measured with the record on the
+                # host, PadaQuad's former default.
+                result_device="cpu",
                 **options,
             )
             value = result.integral.reshape(-1).cpu().numpy()

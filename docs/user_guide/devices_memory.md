@@ -537,6 +537,10 @@ int of at least 1. It logs a warning on the first call of a series (no `state`
 given; later calls that pass the state stay quiet) when:
 
 - `trade_speed_for_memory=True` has no `evaluation_buffer`;
+- `trade_speed_for_memory=True` with `record_evaluations=True` and
+  `result_device` on the solver's device (the default, `None`): the recorded
+  values stay there, so it saves no memory and costs time per call of `f`;
+  pass `result_device="cpu"` or `record_evaluations=False`;
 - `trade_speed_for_memory=True` and the integrand's output requires grad (from
   its parameters or from bounds that require grad): the autograd graph keeps
   what `f` saved for its backward pass on the GPU until the integral is

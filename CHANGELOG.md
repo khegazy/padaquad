@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Changed
 
 - **`record_evaluations=False` keeps the tracked variables.** It now drops only the integrand values (`result.y` is `None`); the tracked variables `f` returns are kept, in the result and in every result `loss_fxn` receives, as with `True`. An integrand with many outputs, such as a gradient integrated as outputs, can so keep a few numbers per node (an energy, for example) without its values. A caller that passes `False` and returns tracked variables now gets them back; to keep none, return none from `f`.
-- **`result_device` defaults to the solver's device** (`None`), not `"cpu"`: a default that names a device was misleading when the solver runs on a CPU or a GPU. Pass `result_device="cpu"` for the former behavior, which moves the recorded values off a GPU. `trade_speed_for_memory=True` therefore lowers GPU memory only with `result_device="cpu"` (or another device) or `record_evaluations=False`.
+- **`result_device` defaults to the solver's device** (`None`), not `"cpu"`: a default that names a device was misleading when the solver runs on a CPU or a GPU. Pass `result_device="cpu"` for the former behavior, which moves the recorded values off a GPU. `trade_speed_for_memory=True` therefore lowers GPU memory only with `result_device="cpu"` (or another device) or `record_evaluations=False`, and the first call of a series logs a warning when it is passed with neither.
 
 ## [2.1.0] - 2026-11-27
 

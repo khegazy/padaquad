@@ -227,9 +227,9 @@ class TestSortRecord:
         assert record["y"][:, 0, 0].tolist() == [0, 1, 2, 3, 4]
 
     @staticmethod
-    def _cuda_record(solver, values):
-        """Two batches recorded out of mesh order on a CUDA solver, with their
-        values (y and one tracked variable, as given) recorded on the CPU."""
+    def _cuda_record(solver, with_y):
+        """Two batches recorded out of mesh order on a CUDA solver, with one
+        tracked variable, and y when ``with_y``, recorded on the CPU."""
         record, chunks = {}, {}
         for mesh_index in ([1], [0]):
             batch = _batch(mesh_index)
@@ -243,7 +243,7 @@ class TestSortRecord:
                 setattr(batch, key, getattr(batch, key).cuda())
             batch.error_ratios = batch.error_ratios.cuda()
             batch.tracked_variables = (2 * batch.nodes,)
-            if "y" not in values:
+            if not with_y:
                 batch.y = None
             record = solver._record_results(
                 record,
@@ -261,7 +261,7 @@ class TestSortRecord:
         device; the values are on the device they were recorded on, the CPU;
         the loop's fields stay on the solver's."""
         solver = adaptive_quadrature("uniform", "bosh3", device="cuda")
-        record, chunks = self._cuda_record(solver, ("y", "tracked"))
+        record, chunks = self._cuda_record(solver, with_y=True)
         record = solver._sort_record(record, chunks, _mesh(2, device="cuda"), "cpu")
         assert record["y"].device.type == "cpu"
         assert record["nodes"].device.type == "cpu"
@@ -275,7 +275,7 @@ class TestSortRecord:
         mesh order there, not moved to the GPU and back; nodes and widths end
         on the given device."""
         solver = adaptive_quadrature("uniform", "bosh3", device="cuda")
-        record, chunks = self._cuda_record(solver, ("tracked",))
+        record, chunks = self._cuda_record(solver, with_y=False)
         key = f"{solver._TRACKED_KEY_PREFIX}0"
         record = solver._sort_record(record, chunks, _mesh(2, device="cuda"), "cuda")
         assert "y" not in record

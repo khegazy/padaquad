@@ -243,3 +243,49 @@ def test_tracked_variables_dtype(dtype):
     tv = result.tracked_variables[0]
     assert tv.dtype == dtype
     assert torch.allclose(tv, result.nodes**2)
+
+
+@pytest.mark.parametrize("take_gradient", TAKE_GRADIENT_VALUES, ids=TAKE_GRADIENT_IDS)
+def test_tracked_variable_must_be_one_row_per_point(take_gradient):
+    """A tracked variable with another number of rows than points raises
+    ValueError. With take_gradient=False its first rows were cut into the
+    subintervals without an error, so the returned rows did not belong to the
+    returned nodes."""
+
+    def f(t):
+        return torch.sin(t), (t.repeat_interleave(2, dim=0),)
+
+    solver = make_uniform_solver("bosh3", atol=1e-8, rtol=1e-8, device="cpu")
+    with pytest.raises(ValueError, match=r"tracked variable 0 .* one row per point"):
+        solver.integrate(
+            f=f,
+            mesh_init=T_INIT,
+            mesh_final=T_FINAL,
+            take_gradient=take_gradient,
+            max_batch=solver.C * 2,
+        )
+
+
+@pytest.mark.parametrize("trade_speed_for_memory", [False, True])
+def test_tracked_variables_missing_in_one_call_raise(trade_speed_for_memory):
+    """An integrand that returns no tracked variables in one call of a pass
+    and returns them in the others raises ValueError. Each call held whole
+    subintervals (max_batch a multiple of C), and the rows of the call without
+    them were returned uninitialized."""
+    calls = {"n": 0}
+
+    def f(t):
+        calls["n"] += 1
+        return torch.sin(t) if calls["n"] == 5 else (torch.sin(t), (3 * t,))
+
+    solver = make_uniform_solver("bosh3", atol=1e-8, rtol=1e-8, device="cpu")
+    torch.manual_seed(0)
+    with pytest.raises(ValueError, match="same tracked variables in every call"):
+        solver.integrate(
+            f=f,
+            mesh_init=T_INIT,
+            mesh_final=T_FINAL,
+            take_gradient=False,
+            max_batch=solver.C * 2,
+            trade_speed_for_memory=trade_speed_for_memory,
+        )

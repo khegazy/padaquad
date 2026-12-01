@@ -2840,8 +2840,10 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         Raises
         ------
         ValueError
-            If f's values are not one row per point (``_call_f``), or (with
-            ``runtime_checks``) contain a NaN or Inf.
+            If f's values or tracked variables are not one row per point
+            (``_call_f``), if a call returns another number of tracked
+            variables than the first, or (with ``runtime_checks``) if the
+            values contain a NaN or Inf.
         torch.OutOfMemoryError
             If one node does not fit in memory (max_batch is already 1).
         """
@@ -2849,6 +2851,7 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
         # and every shrink stops at 1); this guards direct callers.
         assert max_batch > 0
         num_nodes_evaluated = 0
+        n_tracked = 0  # the number of tracked variables of the first call
         while num_nodes_evaluated < len(nodes_flat):
             # The size of this call (a retry shrinks it, not a larger plan).
             max_batch = min(max_batch, len(nodes_flat) - num_nodes_evaluated)
@@ -2871,6 +2874,16 @@ class AdaptiveQuadrature(_MemoryManagement, SolverBase):
 
             integrand, tracked = f_output
             self._check_f_output_finite(integrand, points)
+            # The calls' tracked variables are joined row by row, so a call
+            # without them would leave its rows unset.
+            count = 0 if tracked is None else len(tracked)
+            if num_nodes_evaluated > 0 and count != n_tracked:
+                raise ValueError(
+                    f"f returned {count} tracked variables in one call and "
+                    f"{n_tracked} in an earlier call of the same pass; it must "
+                    "return the same tracked variables in every call."
+                )
+            n_tracked = count
             num_nodes_evaluated += len(integrand)
             # A call that ran is known to fit; the next call may be 10 times
             # larger while the batch size has not converged (_batch_for).

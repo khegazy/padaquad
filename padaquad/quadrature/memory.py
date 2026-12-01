@@ -789,7 +789,8 @@ class _MemoryManagement:
         Raises
         ------
         ValueError
-            If ``f``'s values are not one row per point, shape [N, D].
+            If ``f``'s values are not one row per point, shape [N, D], or a
+            tracked variable is not one row per point, shape [N, ...].
         torch.OutOfMemoryError
             If ``f`` ran out of memory and ``can_shrink`` is False.
         """
@@ -819,6 +820,15 @@ class _MemoryManagement:
                     f"[N, T], one row per point; got shape "
                     f"{list(integrand.shape)} for {len(points)} points."
                 )
+            # The tracked variables are cut into subintervals by their rows,
+            # as the values are.
+            for i, tv in enumerate(tracked or ()):
+                if tv.dim() < 1 or len(tv) != len(points):
+                    raise ValueError(
+                        f"f's tracked variable {i} must have shape [N, ...] for "
+                        f"points of shape [N, T], one row per point; got shape "
+                        f"{list(tv.shape)} for {len(points)} points."
+                    )
             return integrand, tracked
         # Released here, after the except block: inside it the error's
         # traceback still holds f's tensors, so they cannot be freed.

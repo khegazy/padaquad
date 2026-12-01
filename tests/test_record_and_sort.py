@@ -595,6 +595,68 @@ def test_result_shares_no_storage_with_f(device, method, record_evaluations):
     assert len(set(storages)) == len(storages)
 
 
+@needs_cuda
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"take_gradient": False},
+        {"take_gradient": False, "trade_speed_for_memory": True},
+        {"take_gradient": True},
+    ],
+    ids=["split", "trade", "take_gradient"],
+)
+def test_tracked_off_the_solver_device_shares_no_storage(options):
+    """A tracked variable f returns already on result_device (the CPU, for a
+    CUDA solver) is not moved there by PadaQuad, so it is copied once when f
+    returns it: the result's tracked variable, a view of its record for gk21
+    (no shared nodes), shares no storage with what f returned. One pass, one
+    call of f covering it."""
+    returned = []
+
+    def f(t):
+        tracked = 2 * t.cpu()
+        returned.append(tracked)
+        return t, (tracked,)
+
+    solver = adaptive_quadrature("uniform", "gk21", device="cuda", dtype=torch.float64)
+    result, _ = solver.integrate(
+        f,
+        mesh_init=torch.tensor([0.0], dtype=torch.float64, device="cuda"),
+        mesh_final=torch.tensor([1.0], dtype=torch.float64, device="cuda"),
+        result_device="cpu",
+        max_batch=10_000,
+        **options,
+    )
+    assert len(returned) == 1  # one call of f
+    tracked = result.tracked_variables[0]
+    assert torch.equal(tracked, 2 * result.nodes)
+    assert tracked.untyped_storage().data_ptr() != (
+        returned[0].untyped_storage().data_ptr()
+    )
+
+
+@needs_cuda
+def test_call_f_copies_only_tracked_off_the_solver_device():
+    """_call_f returns a tracked variable on the solver's device as the tensor
+    f returned (no copy, the usual case) and copies one f returned on another
+    device."""
+    returned = []
+
+    def f(t):
+        returned.extend([2 * t, (3 * t).cpu()])
+        return t, tuple(returned)
+
+    solver = adaptive_quadrature("uniform", "gk21", device="cuda", dtype=torch.float64)
+    points = torch.linspace(0, 1, 5, dtype=torch.float64, device="cuda")[:, None]
+    _, tracked = solver._call_f(f, (), points, True)
+    assert tracked[0] is returned[0]
+    assert tracked[1] is not returned[1]
+    assert torch.equal(tracked[1], returned[1])
+    assert tracked[1].untyped_storage().data_ptr() != (
+        returned[1].untyped_storage().data_ptr()
+    )
+
+
 class TestFlattenOutput:
     """_flatten_output writes the joined values into one array."""
 

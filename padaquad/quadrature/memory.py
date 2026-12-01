@@ -783,7 +783,8 @@ class _MemoryManagement:
         -------
         tuple or None
             ``f``'s values [N, D] and its tracked variables (or None), as
-            ``_split_f_output`` returns them; None when ``f`` ran out of
+            ``_split_f_output`` returns them, except that a tracked variable
+            off the solver's device is a copy; None when ``f`` ran out of
             memory.
 
         Raises
@@ -829,6 +830,15 @@ class _MemoryManagement:
                         f"points of shape [N, T], one row per point; got shape "
                         f"{list(tv.shape)} for {len(points)} points."
                     )
+            # PadaQuad treats a tracked variable off the solver's device as its
+            # own copy (made by the move to result_device), so its rows can be
+            # returned as a view of it (_flatten_output). One f returned there
+            # is f's tensor: copy it, once. On the solver's device (the usual
+            # case) nothing is copied.
+            if tracked is not None:
+                tracked = tuple(
+                    tv if tv.device == self.device else tv.clone() for tv in tracked
+                )
             return integrand, tracked
         # Released here, after the except block: inside it the error's
         # traceback still holds f's tensors, so they cannot be freed.

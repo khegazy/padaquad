@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Fixed
 
 - **Tracked variables of the wrong shape, or missing from some calls, raise `ValueError`.** A tracked variable with another number of rows than points (for example two rows per point) was cut into subintervals by its first rows with `take_gradient=False`, so `result.tracked_variables` did not belong to `result.nodes`; with `take_gradient=True` it raised an unrelated reshape error. An integrand that returned its tracked variables in some calls of a pass and not in others returned uninitialized rows for the calls without them, or a reshape error. Both now raise `ValueError` naming the problem.
+- **A tracked variable `f` returns on another device than the solver's no longer shares memory with the result.** For example, a GPU solver whose `f` returns a tracked variable already on the CPU, with `result_device="cpu"`: PadaQuad did not need to move it, and for the Gauss-Kronrod methods `result.tracked_variables` could be a view of `f`'s own tensor, so a later change to that tensor by the caller changed the result. Such a tracked variable is now copied once when `f` returns it; one on the solver's device, the usual case, is not copied.
 
 ## [2.1.0] - 2026-11-27
 

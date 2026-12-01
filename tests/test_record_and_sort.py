@@ -58,6 +58,7 @@ def _record(solver, *mesh_indices, take_gradient=False, **kwargs):
             take_gradient,
             _batch(mesh_index, **kwargs),
             torch.tensor(mesh_index),
+            result_device=solver.device,
         )
     return record, chunks
 
@@ -98,7 +99,12 @@ class TestRecordResults:
         results.y = results.y.clone().requires_grad_(True)
         record, chunks = {}, {}
         record = self.solver._record_results(
-            record, chunks, True, results, torch.tensor([0])
+            record,
+            chunks,
+            True,
+            results,
+            torch.tensor([0]),
+            result_device=self.solver.device,
         )
         assert not record["integral"].requires_grad
         assert not record["loss"].requires_grad
@@ -125,7 +131,12 @@ class TestRecordResults:
             batch = _batch(mesh_index)
             batch.tracked_variables = (batch.nodes.clone(), 2 * batch.nodes)
             record = self.solver._record_results(
-                record, chunks, False, batch, torch.tensor(mesh_index)
+                record,
+                chunks,
+                False,
+                batch,
+                torch.tensor(mesh_index),
+                result_device=self.solver.device,
             )
         assert torch.equal(
             torch.cat(chunks["tracked_variables_0"]), torch.cat(chunks["nodes"])
@@ -140,7 +151,14 @@ class TestRecordResults:
         batch = _batch([1])
         batch.tracked_variables = (batch.nodes.clone(),)
         with pytest.raises(ValueError, match="different set of tracked variables"):
-            self.solver._record_results(record, chunks, False, batch, torch.tensor([1]))
+            self.solver._record_results(
+                record,
+                chunks,
+                False,
+                batch,
+                torch.tensor([1]),
+                result_device=self.solver.device,
+            )
 
     def test_a_view_of_a_larger_array_is_copied(self):
         """A chunk that is a view of a larger array (the accepted rows moved to
@@ -151,7 +169,14 @@ class TestRecordResults:
         pass_values = torch.zeros(5, 4, 1, dtype=torch.float64)
         batch.y = pass_values[:2]  # the kept rows of a pass of 5
         whole = batch.nodes
-        self.solver._record_results(record, chunks, False, batch, torch.tensor([1, 2]))
+        self.solver._record_results(
+            record,
+            chunks,
+            False,
+            batch,
+            torch.tensor([1, 2]),
+            result_device=self.solver.device,
+        )
         y_chunk = chunks["y"][-1]
         assert y_chunk.data_ptr() != pass_values.data_ptr()
         assert y_chunk.untyped_storage().nbytes() == y_chunk.nbytes
@@ -201,11 +226,10 @@ class TestSortRecord:
         record = self.solver._sort_record(record, chunks, _mesh(5), "cpu")
         assert record["y"][:, 0, 0].tolist() == [0, 1, 2, 3, 4]
 
-    @needs_cuda
-    def test_chunk_fields_end_on_the_given_device(self):
-        """The fields of chunks are moved to the given device; the loop's
-        fields stay on the solver's."""
-        solver = adaptive_quadrature("uniform", "bosh3", device="cuda")
+    @staticmethod
+    def _cuda_record(solver, with_y):
+        """Two batches recorded out of mesh order on a CUDA solver, with one
+        tracked variable, and y when ``with_y``, recorded on the CPU."""
         record, chunks = {}, {}
         for mesh_index in ([1], [0]):
             batch = _batch(mesh_index)
@@ -218,14 +242,47 @@ class TestSortRecord:
             ):
                 setattr(batch, key, getattr(batch, key).cuda())
             batch.error_ratios = batch.error_ratios.cuda()
+            batch.tracked_variables = (2 * batch.nodes,)
+            if not with_y:
+                batch.y = None
             record = solver._record_results(
-                record, chunks, False, batch, torch.tensor(mesh_index, device="cuda")
+                record,
+                chunks,
+                False,
+                batch,
+                torch.tensor(mesh_index, device="cuda"),
+                result_device="cpu",
             )
+        return record, chunks
+
+    @needs_cuda
+    def test_chunk_fields_end_on_the_given_device(self):
+        """The fields of chunks other than the values are moved to the given
+        device; the values are on the device they were recorded on, the CPU;
+        the loop's fields stay on the solver's."""
+        solver = adaptive_quadrature("uniform", "bosh3", device="cuda")
+        record, chunks = self._cuda_record(solver, with_y=True)
         record = solver._sort_record(record, chunks, _mesh(2, device="cuda"), "cpu")
         assert record["y"].device.type == "cpu"
         assert record["nodes"].device.type == "cpu"
         assert record["mesh_quadratures"].device.type == "cuda"
         assert record["y"][:, 0, 0].tolist() == [0, 1]
+
+    @needs_cuda
+    def test_sort_record_leaves_values_in_place(self):
+        """Without y (record_evaluations=False the record is sorted on the
+        solver's device), the tracked variable recorded on the CPU is put in
+        mesh order there, not moved to the GPU and back; nodes and widths end
+        on the given device."""
+        solver = adaptive_quadrature("uniform", "bosh3", device="cuda")
+        record, chunks = self._cuda_record(solver, with_y=False)
+        key = f"{solver._TRACKED_KEY_PREFIX}0"
+        record = solver._sort_record(record, chunks, _mesh(2, device="cuda"), "cuda")
+        assert "y" not in record
+        assert record[key].device.type == "cpu"
+        assert record[key][:, 0, 0].tolist() == [0, 2]
+        assert record["nodes"].device.type == "cuda"
+        assert record["h"].device.type == "cuda"
 
     @pytest.mark.parametrize(
         "mesh_index", [[[0, 1], [1]], [[0, 3], [1]]], ids=["twice", "gap"]
@@ -268,7 +325,12 @@ class TestSortRecord:
             batch.y = batch.y.clone().requires_grad_()
             leaves.append(batch.y)
             record = self.solver._record_results(
-                record, chunks, False, batch, torch.tensor(mesh_index)
+                record,
+                chunks,
+                False,
+                batch,
+                torch.tensor(mesh_index),
+                result_device=self.solver.device,
             )
         record = self.solver._sort_record(record, chunks, _mesh(3), "cpu")
         weights = torch.arange(1.0, 4.0, dtype=torch.float64).view(3, 1, 1)
@@ -302,6 +364,7 @@ def _tracked_peak(t):
         {"f": _tracked_peak},
         {"f": _tracked_peak, "trade_speed_for_memory": True},
         {"record_evaluations": False},
+        {"f": _tracked_peak, "record_evaluations": False},
         {"max_adaptive_splits": 3},
         {"method": "gk21"},
     ],
@@ -313,6 +376,7 @@ def _tracked_peak(t):
         "tracked",
         "trade",
         "no_record",
+        "tracked_no_record",
         "split_cap",
         "gk21",
     ],
@@ -358,6 +422,8 @@ def test_every_record_path_returns_mesh_order(options):
         assert torch.equal(getattr(result, key), getattr(other, key)), key
     if result.y is not None:
         assert torch.equal(result.y, other.y)
+    if f is _tracked_peak:
+        assert torch.equal(result.tracked_variables[0], 2 * result.nodes)
     assert torch.equal(state.mesh, other_state.mesh)
 
 
@@ -424,7 +490,12 @@ def test_fields_are_copied_one_at_a_time(stage):
         tracked = torch.ones(len(mesh_index), 4, 2**17, dtype=torch.float64).cuda()
         batch.tracked_variables = (tracked, 2 * tracked)
         record = solver._record_results(
-            record, chunks, False, batch, torch.tensor(mesh_index, device="cuda")
+            record,
+            chunks,
+            False,
+            batch,
+            torch.tensor(mesh_index, device="cuda"),
+            result_device=solver.device,
         )
     del batch, tracked  # the record's chunks are the only names of the values
     field = 4 * 4 * 2**17 * 8
@@ -489,16 +560,18 @@ def test_record_device_peak_at_the_end(method, f, options, bound):
     assert torch.cuda.max_memory_allocated() - before < bound * values
 
 
+@pytest.mark.parametrize("record_evaluations", [True, False])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=needs_cuda)])
 @pytest.mark.parametrize("method", ["gk21", "bosh3"])
-def test_result_shares_no_storage_with_f(device, method):
+def test_result_shares_no_storage_with_f(device, method, record_evaluations):
     """With the record on the solver's device, a one-pass call (every
     subinterval of the starting mesh accepted, so one call of f covers the
     pass and its output is recorded as it is) returns values, nodes and
     tracked variables that share storage with nothing f returned or was given,
     and not with each other: f = t (its output is its input) and an f that
-    keeps its outputs and inputs. ``max_batch`` is given so that no test call
-    of f comes before the pass."""
+    keeps its outputs and inputs, with and without the values recorded.
+    ``max_batch`` is given so that no test call of f comes before the
+    pass."""
     kept = []
 
     def f(t):
@@ -512,11 +585,76 @@ def test_result_shares_no_storage_with_f(device, method):
         mesh_final=torch.tensor([1.0], dtype=torch.float64, device=device),
         result_device=device,
         max_batch=10_000,
+        record_evaluations=record_evaluations,
     )
     assert len(kept) == 2  # one call of f
-    returned = [result.y, result.nodes, *result.tracked_variables]
+    assert (result.y is None) == (not record_evaluations)
+    returned = [result.y] if record_evaluations else []
+    returned += [result.nodes, *result.tracked_variables]
     storages = [x.untyped_storage().data_ptr() for x in returned + kept[:1]]
     assert len(set(storages)) == len(storages)
+
+
+@needs_cuda
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"take_gradient": False},
+        {"take_gradient": False, "trade_speed_for_memory": True},
+        {"take_gradient": True},
+    ],
+    ids=["split", "trade", "take_gradient"],
+)
+def test_tracked_off_the_solver_device_shares_no_storage(options):
+    """A tracked variable f returns already on result_device (the CPU, for a
+    CUDA solver) is not moved there by PadaQuad, so it is copied once when f
+    returns it: the result's tracked variable, a view of its record for gk21
+    (no shared nodes), shares no storage with what f returned. One pass, one
+    call of f covering it."""
+    returned = []
+
+    def f(t):
+        tracked = 2 * t.cpu()
+        returned.append(tracked)
+        return t, (tracked,)
+
+    solver = adaptive_quadrature("uniform", "gk21", device="cuda", dtype=torch.float64)
+    result, _ = solver.integrate(
+        f,
+        mesh_init=torch.tensor([0.0], dtype=torch.float64, device="cuda"),
+        mesh_final=torch.tensor([1.0], dtype=torch.float64, device="cuda"),
+        result_device="cpu",
+        max_batch=10_000,
+        **options,
+    )
+    assert len(returned) == 1  # one call of f
+    tracked = result.tracked_variables[0]
+    assert torch.equal(tracked, 2 * result.nodes)
+    assert tracked.untyped_storage().data_ptr() != (
+        returned[0].untyped_storage().data_ptr()
+    )
+
+
+@needs_cuda
+def test_call_f_copies_only_tracked_off_the_solver_device():
+    """_call_f returns a tracked variable on the solver's device as the tensor
+    f returned (no copy, the usual case) and copies one f returned on another
+    device."""
+    returned = []
+
+    def f(t):
+        returned.extend([2 * t, (3 * t).cpu()])
+        return t, tuple(returned)
+
+    solver = adaptive_quadrature("uniform", "gk21", device="cuda", dtype=torch.float64)
+    points = torch.linspace(0, 1, 5, dtype=torch.float64, device="cuda")[:, None]
+    _, tracked = solver._call_f(f, (), points, True)
+    assert tracked[0] is returned[0]
+    assert tracked[1] is not returned[1]
+    assert torch.equal(tracked[1], returned[1])
+    assert tracked[1].untyped_storage().data_ptr() != (
+        returned[1].untyped_storage().data_ptr()
+    )
 
 
 class TestFlattenOutput:

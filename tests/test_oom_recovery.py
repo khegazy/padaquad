@@ -135,7 +135,8 @@ def _evaluate(solver, f, mesh, step_idxs, max_batch):
         mesh,
         step_idxs,
         max_batch=max_batch,
-        values_device=torch.device("cpu"),
+        record_device=torch.device("cpu"),
+        record_evaluations=True,
         buffer_bytes=0,
     )
 

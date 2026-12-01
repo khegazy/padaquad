@@ -26,6 +26,7 @@ import torch
 from _helpers import needs_cuda
 
 from padaquad import adaptive_quadrature, integrate
+from padaquad.quadrature.base import AdaptiveQuadrature
 
 BOUNDS = {
     "mesh_init": torch.tensor([0.0], dtype=torch.float64),
@@ -64,7 +65,11 @@ def _exp30(t, *args):
 
 def _run(method="gk7", sampling="uniform", f=_exp30, device="cpu", **kwargs):
     """Integrate f over [0, 1] (seed 0, take_gradient=False by default); return
-    the result, the state and the number of points f was called on."""
+    the result, the state and the number of points f was called on. On CUDA
+    the result goes to the CPU unless result_device is given, so the values
+    leave the solver's device (the cross-device paths)."""
+    if device == "cuda":
+        kwargs.setdefault("result_device", "cpu")
     options = {"atol": 1e-14, "rtol": 1e-8, "device": device} | {
         k: kwargs.pop(k)
         for k in ("atol", "rtol", "error_norm", "merge_rule")
@@ -79,20 +84,23 @@ def _run(method="gk7", sampling="uniform", f=_exp30, device="cpu", **kwargs):
     return result, state, counter.n_points
 
 
-def _assert_same_refinement(default, other, values=True):
-    """Same subintervals, nodes, contributions and integral, bit for bit (NaN
-    equal to NaN); with ``values``, the same integrand and tracked values."""
+def _assert_same_tracked(default, other):
+    """The same tracked variables, bit for bit, or None in both."""
+    assert (default is None) == (other is None)
+    for a, b in zip(default or (), other or (), strict=True):
+        assert torch.equal(a.cpu(), b.cpu())
+
+
+def _assert_same_refinement(default, other, y=True):
+    """Same subintervals, nodes, contributions, integral and tracked variables,
+    bit for bit (NaN equal to NaN); with ``y``, the same integrand values."""
     fields = ["h", "nodes", "mesh_quadratures", "integral", "integral_error"]
-    for field in fields + (["y"] if values else []):
+    for field in fields + (["y"] if y else []):
         a, b = getattr(default, field).cpu(), getattr(other, field).cpu()
         assert torch.equal(
             torch.nan_to_num(a, nan=7.0), torch.nan_to_num(b, nan=7.0)
         ), f"{field} differs"
-    if values and default.tracked_variables is not None:
-        for a, b in zip(
-            default.tracked_variables, other.tracked_variables, strict=True
-        ):
-            assert torch.equal(a.cpu(), b.cpu())
+    _assert_same_tracked(default.tracked_variables, other.tracked_variables)
     assert default.converged == other.converged
 
 
@@ -102,12 +110,11 @@ def _compare(setting, **kwargs):
     other, other_state, n_other = _run(**kwargs, **SETTINGS[setting])
     assert n_default == n_other
     recorded = SETTINGS[setting].get("record_evaluations", True)
-    _assert_same_refinement(default, other, values=recorded)
+    _assert_same_refinement(default, other, y=recorded)
     if recorded:
         assert torch.equal(default_state.mesh, other_state.mesh)
     else:
         assert other.y is None
-        assert other.tracked_variables is None
     return other
 
 
@@ -141,7 +148,7 @@ def test_refinement_does_not_depend_on_max_batch(setting, device):
         result, _, n_points = _run(device=device, max_batch=max_batch, **options)
         assert n_points == n_reference
         _assert_same_refinement(
-            reference, result, values=options.get("record_evaluations", True)
+            reference, result, y=options.get("record_evaluations", True)
         )
 
 
@@ -296,20 +303,37 @@ def _value_devices(trade, record=True):
 
 @needs_cuda
 @pytest.mark.parametrize(
-    ("trade", "record", "values"),
-    [(True, True, "cpu"), (False, True, "cuda"), (False, False, None)],
+    ("trade", "record", "y_device", "tracked_device"),
+    [
+        (True, True, "cpu", "cpu"),
+        (False, True, "cuda", "cuda"),
+        (False, False, None, "cuda"),
+        (True, False, None, "cpu"),
+    ],
 )
-def test_value_devices(trade, record, values):
-    """The values (and tracked variables) are on result_device with
-    trade_speed_for_memory, on the solver's device without it, and absent
-    without record_evaluations; the rest is on the solver's device. The result
+def test_value_devices(trade, record, y_device, tracked_device):
+    """The values and tracked variables are on result_device with
+    trade_speed_for_memory and on the solver's device without it; without
+    record_evaluations the values are absent and the tracked variables are
+    where they would be with it. The rest is on the solver's device. The result
     itself is on result_device, apart from the integral and the state."""
     seen, result, state = _value_devices(trade, record)
-    assert seen == {(values, values, "cuda", "cuda", "cuda")}
+    assert seen == {(y_device, tracked_device, "cuda", "cuda", "cuda")}
+    assert result.tracked_variables[0].device.type == "cpu"
     assert result.nodes.device.type == "cpu"
     assert result.h.device.type == "cpu"
     assert result.integral.device.type == "cuda"
     assert state.mesh.device.type == "cuda"
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_result_device_defaults_to_solver_device(device):
+    """Without result_device the per-subinterval arrays of the result stay on
+    the solver's device, GPU or CPU (not through _run, which passes one)."""
+    solver = adaptive_quadrature("uniform", method="gk7", device=device)
+    result, _ = solver.integrate(torch.sin, **BOUNDS, take_gradient=False)
+    for field in ("nodes", "h", "y", "mesh_quadratures"):
+        assert getattr(result, field).device.type == device, field
 
 
 @needs_cuda
@@ -344,11 +368,56 @@ def test_default_holds_a_pass_once(record):
         max_batch=230,
         max_adaptive_splits=1,
         record_evaluations=record,
+        result_device="cpu",
     )
     torch.cuda.synchronize()
     peak = torch.cuda.max_memory_allocated() - base
     assert len(result.h) == 1500  # 500 of the 1000 were split once
     assert peak < 1.8 * 1000 * solver.C * 4096 * 8, peak
+
+
+@needs_cuda
+def test_no_record_tracked_peak():
+    """trade_speed_for_memory=True without a buffer, result_device=None and
+    record_evaluations=False, with a tracked variable: the values of each call
+    of f are integrated and dropped, so the GPU never holds a pass's values
+    (the integrand and mesh of test_default_holds_a_pass_once). Recording the
+    tracked variable must not make the pass's values be written into one array
+    for the pass: that would hold at least the pass's values. Measured on an
+    A100: 0.58 times the pass's values, with or without the tracked variable,
+    and on main without it (the per-subinterval arrays of the 4096 outputs at
+    the end of the call); 1.39 without trade_speed_for_memory, where the pass
+    is held."""
+    freqs = torch.linspace(1.0, 2.0, 4096, dtype=torch.float64, device="cuda")
+
+    def f(t):
+        return torch.sin(t * freqs * (1 + 20000 * (t > 0.5))), (t,)
+
+    mesh = torch.linspace(0.0, 1.0, 1001, dtype=torch.float64, device="cuda")[:, None]
+    solver = adaptive_quadrature(
+        "uniform", method="gk21", device="cuda", atol=1e-10, rtol=1e-10
+    )
+    pass_bytes = 1000 * solver.C * 4096 * 8  # the first pass's values
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    result, _ = solver.integrate(
+        f,
+        mesh=mesh,
+        take_gradient=False,
+        max_batch=230,
+        max_adaptive_splits=1,
+        trade_speed_for_memory=True,
+        result_device=None,
+        record_evaluations=False,
+    )
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - base
+    assert len(result.h) == 1500
+    assert result.y is None
+    assert result.tracked_variables[0].shape == result.nodes.shape
+    assert peak < 0.9 * pass_bytes, peak / pass_bytes
 
 
 @needs_cuda
@@ -486,8 +555,8 @@ def test_pass_array_out_of_memory_names_the_remedies(monkeypatch):
 @needs_cuda
 def test_device_peak_memory_is_lower():
     """gk21, 4096 outputs, 1000 subintervals of a fixed mesh, calls of 230
-    points: the peak on the GPU is at least 2 times lower with
-    trade_speed_for_memory (the values of the whole pass leave the device, while
+    points, result_device="cpu": the peak on the GPU is at least 2 times lower
+    with trade_speed_for_memory (the values of the whole pass leave the device, while
     the contributions and error estimates of every subinterval stay)."""
     freqs = torch.linspace(1.0, 2.0, 4096, dtype=torch.float64, device="cuda")
 
@@ -509,6 +578,7 @@ def test_device_peak_memory_is_lower():
             max_batch=230,
             max_adaptive_splits=0,
             trade_speed_for_memory=trade,
+            result_device="cpu",
         )
         torch.cuda.synchronize()
         peaks[trade] = torch.cuda.max_memory_allocated() - base
@@ -571,6 +641,13 @@ WARNINGS = {
         "gradient_as_output",
     ),
     "no_record": ({"record_evaluations": False}, torch.sin, "merge_rule='power_law'"),
+    # The recorded values stay on the solver's device (the default
+    # result_device=None), so trading speed saves no memory there.
+    "trade_same_device": (
+        {"trade_speed_for_memory": True, "evaluation_buffer": 10**6},
+        torch.sin,
+        "saves no memory",
+    ),
 }
 
 
@@ -592,16 +669,18 @@ def test_warning_on_first_call_only(name, caplog):
     "options",
     [
         {},
-        # The values stay on the solver's device: no warning (the author's choice).
+        # The values are not recorded, so they are dropped early (no state's
+        # mesh is built, so its merge rule does not matter).
         {
             "trade_speed_for_memory": True,
             "evaluation_buffer": 10**6,
-            "result_device": None,
+            "record_evaluations": False,
+            "build_state_mesh": False,
         },
         # No state's mesh is built, so its merge rule does not matter.
         {"record_evaluations": False, "build_state_mesh": False},
     ],
-    ids=["default", "trade_same_device", "no_record_no_state_mesh"],
+    ids=["default", "trade_no_record", "no_record_no_state_mesh"],
 )
 def test_no_warning(options, caplog):
     solver = adaptive_quadrature("uniform", method="gk21", device="cpu")
@@ -610,60 +689,117 @@ def test_no_warning(options, caplog):
     assert not caplog.records
 
 
+@needs_cuda
+def test_no_warning_trade_to_another_device(caplog):
+    """trade_speed_for_memory moves the recorded values off the GPU: no
+    warning."""
+    solver = adaptive_quadrature("uniform", method="gk21", device="cuda")
+    bounds = {k: v.cuda() for k, v in BOUNDS.items()}
+    with caplog.at_level(logging.WARNING, logger="padaquad.quadrature.base"):
+        solver.integrate(
+            torch.sin,
+            **bounds,
+            take_gradient=False,
+            trade_speed_for_memory=True,
+            evaluation_buffer=10**6,
+            result_device="cpu",
+        )
+    assert not caplog.records
+
+
 # ---------------------------------------------------------------------------
 # (e) record_evaluations=False
 # ---------------------------------------------------------------------------
 
 
-def test_no_record_state_mesh_is_power_law():
+@pytest.mark.parametrize("device", DEVICES)
+def test_no_record_state_mesh_is_power_law(device):
     """Without values the state's mesh is the one merge_rule="power_law" builds
-    from the same run."""
-    no_record, no_record_state, _ = _run(
-        f=_peak,
-        method="bosh3",
-        atol=1e-9,
-        rtol=1e-6,
-        max_batch=50,
+    from the same run, with or without a tracked variable (on CUDA the record
+    goes to result_device="cpu", so a mesh built there instead of on the
+    solver's device could differ)."""
+    peak = {"f": _peak, "method": "bosh3", "atol": 1e-9, "rtol": 1e-6}
+    options = {"max_batch": 50, "device": device, "result_device": "cpu"}
+    no_record, no_record_state, _ = _run(**peak, **options, record_evaluations=False)
+    power_law, power_law_state, _ = _run(**peak, **options, merge_rule="power_law")
+    _assert_same_refinement(power_law, no_record, y=False)
+    assert torch.equal(no_record_state.mesh, power_law_state.mesh)
+    tracked, tracked_state, _ = _run(
+        **(peak | {"f": lambda t, *a: (_peak(t), (t,))}),
+        **options,
         record_evaluations=False,
     )
-    power_law, power_law_state, _ = _run(
-        f=_peak,
-        method="bosh3",
-        atol=1e-9,
-        rtol=1e-6,
-        max_batch=50,
-        merge_rule="power_law",
-    )
-    _assert_same_refinement(power_law, no_record, values=False)
-    assert torch.equal(no_record_state.mesh, power_law_state.mesh)
+    assert torch.equal(tracked_state.mesh, no_record_state.mesh)
+    assert torch.equal(tracked.tracked_variables[0], tracked.nodes)
 
 
-def test_no_record_loss_receives_no_values():
+def _loss_results(record, **kwargs):
+    """Run _run with record_evaluations=record and return every result
+    loss_fxn received, and the number of subintervals the re-check removed."""
     seen = []
+    removed = []
+    remove = AdaptiveQuadrature._remove_failed_record_panels
+
+    def spy(self, record_, keep, *args):
+        removed.append(int((~keep).sum()))
+        return remove(self, record_, keep, *args)
 
     def loss_fxn(r):
-        seen.append((r.y, r.tracked_variables))
+        seen.append(r)
         return r.integral.sum()
 
-    _run(f=_tracked, max_batch=50, record_evaluations=False, loss_fxn=loss_fxn)
-    assert seen and set(seen) == {(None, None)}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(AdaptiveQuadrature, "_remove_failed_record_panels", spy)
+        _run(record_evaluations=record, loss_fxn=loss_fxn, **kwargs)
+    return seen, sum(removed)
+
+
+def test_no_record_loss_receives_tracked_without_values():
+    """Every result loss_fxn receives has no values and the same tracked
+    variables as with record_evaluations=True."""
+    default, _ = _loss_results(True, f=_tracked, max_batch=50)
+    other, _ = _loss_results(False, f=_tracked, max_batch=50)
+    assert len(default) == len(other) > 0
+    for a, b in zip(default, other, strict=True):
+        assert b.y is None
+        _assert_same_tracked(a.tracked_variables, b.tracked_variables)
+
+
+def test_no_record_removal_keeps_tracked():
+    """The results of the subintervals the re-check removes carry the same
+    tracked variables with and without record_evaluations."""
+    options = {
+        "f": lambda t, *a: (_peak(t), (2 * t,)),
+        "method": "bosh3",
+        "atol": 1e-9,
+        "rtol": 1e-6,
+        "max_batch": 50,
+    }
+    default, removed = _loss_results(True, **options)
+    other, other_removed = _loss_results(False, **options)
+    assert removed == other_removed > 0
+    assert len(default) == len(other)
+    for a, b in zip(default, other, strict=True):
+        assert b.y is None
+        _assert_same_tracked(a.tracked_variables, b.tracked_variables)
 
 
 def test_no_record_with_take_gradient():
-    """record_evaluations=False with per-batch backward: the same integral and
-    gradient, no values."""
+    """record_evaluations=False with per-batch backward: the same integral,
+    gradient and tracked variables, no values."""
     results = {}
     for record in (True, False):
         theta = torch.tensor(1.5, dtype=torch.float64, requires_grad=True)
         result, _, _ = _run(
-            f=lambda t, *a: torch.sin(theta * t),
+            f=lambda t, *a: (torch.sin(theta * t), (t**2,)),
             take_gradient=True,
             max_batch=50,
             record_evaluations=record,
         )
         results[record] = (result, theta.grad)
-    _assert_same_refinement(results[True][0], results[False][0], values=False)
+    _assert_same_refinement(results[True][0], results[False][0], y=False)
     assert results[False][0].y is None
+    assert results[False][0].tracked_variables is not None
     assert torch.equal(results[True][1], results[False][1])
 
 

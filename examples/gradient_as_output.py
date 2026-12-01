@@ -15,9 +15,10 @@ better: let ``f`` return the gradient of the integrand as extra outputs. The
 integral of those outputs is the gradient of the integral (the parameters do
 not change the bounds here, so no boundary terms appear), and no graph is kept
 after a call of ``f``. It is also what makes ``trade_speed_for_memory=True``
-worthwhile for a gradient: that option moves the integrand values off the
-solver's device as soon as they are integrated, which saves little when an
-autograd graph keeps what ``f`` saved for its backward pass on the device.
+worthwhile for a gradient: that option moves the integrand values to
+``result_device`` (for example ``"cpu"``) as soon as they are integrated, which
+saves little when an autograd graph keeps what ``f`` saved for its backward
+pass on the solver's device.
 
 The integrand here is ``f(t; a, b) = a sin(b t^2)`` on ``[0, 3]``, with
 parameters ``theta = (a, b)``. Its gradient,

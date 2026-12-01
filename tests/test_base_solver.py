@@ -483,20 +483,23 @@ class TestHostWaits:
         cuda = torch.device("cuda", torch.cuda.current_device())
         waits = _host_waits(
             lambda: solver._evaluate_f_on_mesh(
-                torch.sin, (), mesh, waiting, False, cuda, float("inf")
+                torch.sin, (), mesh, waiting, False, cuda, True, float("inf")
             )
         )
         assert waits == 3 * runtime_checks  # three calls of f
 
+    @pytest.mark.parametrize("record_evaluations", [True, False])
     @pytest.mark.parametrize("result_device", [None, "cpu"])
-    def test_loop_reads_once_per_pass_and_record_only_values(self, result_device):
+    def test_loop_reads_once_per_pass_and_record_only_values(
+        self, result_device, record_evaluations
+    ):
         """Over an integration of several passes, the loop reads the device once
         per pass at its condition (which subintervals wait) and once when none
         is left. Recording the accepted subintervals reads nothing with the
         record on the GPU, and with result_device="cpu" only for the copy of
-        the values to the host (y and the tracked variable); putting the record
-        in mesh order reads twice (whether it is in order, and the runtime
-        check that it covers the mesh once)."""
+        the values to the host (the tracked variable, and y when it is
+        recorded); putting the record in mesh order reads twice (whether it is
+        in order, and the runtime check that it covers the mesh once)."""
         calls = {"passes": 0, "records": 0}
 
         def run():
@@ -523,6 +526,7 @@ class TestHostWaits:
                 take_gradient=False,
                 max_batch=10**6,
                 result_device=result_device,
+                record_evaluations=record_evaluations,
             )
 
         condition = _lines(AdaptiveQuadrature.integrate, "while len(waiting")
@@ -530,7 +534,8 @@ class TestHostWaits:
         assert _host_waits(run, condition) == calls["passes"] + 1
         assert calls["passes"] > 2
         record = _host_waits(run, _lines(AdaptiveQuadrature._record_results))
-        assert record == (0 if result_device is None else 2 * calls["records"])
+        per_record = 1 + record_evaluations  # the tracked variable, and y
+        assert record == (0 if result_device is None else per_record * calls["records"])
         if result_device is None:
             assert _host_waits(run, _lines(AdaptiveQuadrature._sort_record)) == 2
 

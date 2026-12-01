@@ -112,4 +112,7 @@ The integrand may return a pair `(values, tracked_variables)`, where
 evaluated at every node but not integrated, and come back in
 `result.tracked_variables`, detached and aligned row by row with `result.nodes`
 and `result.y`. In the per-batch result passed to `loss_fxn` they keep one row
-per subinterval (shape `[N, C, ...]`).
+per subinterval (shape `[N, C, ...]`). They are kept with
+`record_evaluations=False`, which drops only `result.y`, so an integrand with
+many outputs can keep a few tracked numbers per node without its values
+({ref}`ug-trade-speed-for-memory`).

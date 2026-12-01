@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-11-30
+
+### Changed
+
+- **`record_evaluations=False` keeps the tracked variables.** It now drops only the integrand values (`result.y` is `None`); the tracked variables `f` returns are kept, in the result and in every result `loss_fxn` receives, as with `True`. An integrand with many outputs, such as a gradient integrated as outputs, can so keep a few numbers per node (an energy, for example) without its values. A caller that passes `False` and returns tracked variables now gets them back; to keep none, return none from `f`.
+- **`result_device` defaults to the solver's device** (`None`), not `"cpu"`: a default that names a device was misleading when the solver runs on a CPU or a GPU. A GPU call that does not pass it now keeps the recorded values and the other per-subinterval arrays of the result on the GPU: the GPU holds the whole record during the call, and its peak at the end of the call was 2.1 to 2.8 times the recorded values on an A100 (user guide, "Memory at the end of a call"). Pass `result_device="cpu"` for the former behavior, which moves the recorded values off a GPU. `trade_speed_for_memory=True` therefore lowers GPU memory only with `result_device="cpu"` (or another device) or `record_evaluations=False`, and the first call of a series logs a warning when it is passed with neither.
+
+### Fixed
+
+- **Tracked variables of the wrong shape, or missing from some calls, raise `ValueError`.** A tracked variable with another number of rows than points (for example two rows per point) was cut into subintervals by its first rows with `take_gradient=False`, so `result.tracked_variables` did not belong to `result.nodes`; with `take_gradient=True` it raised an unrelated reshape error. An integrand that returned its tracked variables in some calls of a pass and not in others returned uninitialized rows for the calls without them, or a reshape error. Both now raise `ValueError` naming the problem.
+- **A tracked variable `f` returns on another device than the solver's no longer shares memory with the result.** For example, a GPU solver whose `f` returns a tracked variable already on the CPU, with `result_device="cpu"`: PadaQuad did not need to move it, and for the Gauss-Kronrod methods `result.tracked_variables` could be a view of `f`'s own tensor, so a later change to that tensor by the caller changed the result. Such a tracked variable is now copied once when `f` returns it; one on the solver's device, the usual case, is not copied.
+
 ## [2.1.0] - 2026-11-27
 
 ### Added
